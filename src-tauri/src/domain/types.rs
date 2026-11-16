@@ -123,3 +123,19 @@ pub struct ModelTestResult {
     pub latency_ms: u32,
     pub model: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingCredentials {
+    pub use_text_key: bool,
+    pub has_api_key: bool,
+}
+
+impl Default for EmbeddingCredentials {
+    fn default() -> Self {
+        Self {
+            use_text_key: true,
+            has_api_key: false,
+        }
+    }
+}

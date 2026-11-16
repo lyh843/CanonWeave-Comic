@@ -601,6 +601,10 @@ async function installMock(page: import("@playwright/test").Page) {
                 error: 0,
                 otherModel: 0,
               };
+            case "embedding_credentials_get":
+              return { useTextKey: true, hasApiKey: false };
+            case "comic_image_config":
+              return { baseUrl: "https://images.example/v1", model: "image-model", size: "1024x1024", hasApiKey: true };
             case "embedding_test":
               return {
                 ok: true,
@@ -1397,19 +1401,19 @@ test("workspace pages render with local fixture data", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByText("雨夜的第七封信").first()).toBeVisible();
   const primaryNav = page.locator("aside nav button");
-  await expect(primaryNav.nth(1)).toContainText("Agent");
-  await expect(primaryNav.nth(2)).toContainText("正文");
+  await expect(primaryNav.nth(1)).toContainText("创作助手");
+  await expect(primaryNav.nth(2)).toContainText("漫画工坊");
   await expect(page.getByText("创作流水线")).toBeVisible();
   await expect(page.getByText("章节工艺卡").first()).toBeVisible();
   await page.waitForTimeout(400);
   await page.screenshot({ path: path.join("test-results", "overview.png") });
 
-  await page.getByRole("button", { name: "灵感与卷章", exact: true }).click();
+  await page.getByRole("button", { name: "故事与分话", exact: true }).click();
   await expect(page.getByText("种子卡").first()).toBeVisible();
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join("test-results", "seed.png") });
 
-  await page.getByRole("button", { name: /^Agent/ }).click();
+  await page.getByRole("button", { name: "创作助手", exact: true }).click();
   await expect(page.getByText("Agent 协作工作流")).toBeVisible();
   await expect(page.getByText("下一步").first()).toBeVisible();
   await expect(page.getByRole("button", { name: "灵感方向", exact: true })).toBeVisible();
@@ -1462,7 +1466,7 @@ test("workspace pages render with local fixture data", async ({ page }) => {
   await expect(page.getByText("建议把第一场放在守夜之后")).toBeVisible();
   await page.screenshot({ path: path.join("test-results", "chat.png") });
 
-  await page.getByRole("button", { name: "灵感与卷章", exact: true }).click();
+  await page.getByRole("button", { name: "故事与分话", exact: true }).click();
   await page.getByRole("button", { name: "叙事蓝本", exact: true }).click();
   await expect(page.getByText("叙事逻辑链")).toBeVisible();
   await page.getByRole("button", { name: "编辑 林澈", exact: true }).click();
@@ -1513,7 +1517,7 @@ test("workspace pages render with local fixture data", async ({ page }) => {
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join("test-results", "wiki.png") });
 
-  await page.getByRole("button", { name: "正文", exact: true }).click();
+  await page.getByRole("button", { name: "故事脚本", exact: true }).click();
   await page.waitForTimeout(1200);
   await page.screenshot({ path: path.join("test-results", "studio.png") });
 
@@ -1552,7 +1556,7 @@ test("workspace pages render with local fixture data", async ({ page }) => {
 test("agent workbench fits both desktop review sizes", async ({ page }) => {
   await installMock(page);
   await page.goto("/");
-  await page.getByRole("button", { name: /^Agent/ }).click();
+  await page.getByRole("button", { name: "创作助手", exact: true }).click();
   await expect(page.getByText("Agent 协作工作流")).toBeVisible();
 
   await page.setViewportSize({ width: 1440, height: 900 });

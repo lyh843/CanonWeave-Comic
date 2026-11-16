@@ -13,7 +13,10 @@ use crate::{
 pub struct AppState {
     pub project: Mutex<Option<LoadedProject>>,
     pub model_store: ModelStore,
+    pub image_store: crate::comic::ImageStore,
+    pub image_slots: Arc<tokio::sync::Semaphore>,
     pub api_keys: ApiKeyCache,
+    pub embedding_keys: ApiKeyCache,
     pub model: Mutex<ModelConfig>,
     pub cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
@@ -23,9 +26,12 @@ impl AppState {
         let model_store = ModelStore::new(&config_dir);
         let model = model_store.load();
         Self {
+            image_store: crate::comic::ImageStore::new(&config_dir),
+            image_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             project: Mutex::new(None),
             model_store,
             api_keys: ApiKeyCache::default(),
+            embedding_keys: ApiKeyCache::for_account(crate::model::EMBEDDING_KEY_ACCOUNT),
             model: Mutex::new(model),
             cancellations: Mutex::new(HashMap::new()),
         }

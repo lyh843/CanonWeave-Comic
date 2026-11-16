@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { AppShell } from "@/components/AppShell";
 import { AuditPage } from "@/features/audit/AuditPage";
-import { CanonPage } from "@/features/canon/CanonPage";
+import { CanonPage, ModelSettingsPage } from "@/features/canon/CanonPage";
 import { CharactersPage } from "@/features/characters/CharactersPage";
 import { Onboarding } from "@/features/onboarding/Onboarding";
 import { PromisesPage } from "@/features/promises/PromisesPage";
@@ -15,6 +15,7 @@ const SeedPage = lazy(() =>
 const StudioPage = lazy(() =>
   import("@/features/studio/StudioPage").then((module) => ({ default: module.StudioPage })),
 );
+const ComicPage = lazy(() => import("@/features/comic/ComicPage").then((module) => ({ default: module.ComicPage })));
 const MapPage = lazy(() =>
   import("@/features/map/MapPage").then((module) => ({ default: module.MapPage })),
 );
@@ -107,6 +108,7 @@ export default function App() {
   }
 
   const closeProject = async () => {
+    if (useAppStore.getState().comicDirty && !window.confirm("漫画分镜有未保存修改，放弃修改并关闭项目？")) return;
     await ipc.closeProject();
     setProject(null);
     setNav("overview");
@@ -114,6 +116,8 @@ export default function App() {
 
   return (
     <AppShell project={project} onClose={closeProject}>
+      {nav === "models" ? <ModelSettingsPage model={model} /> : null}
+      {nav === "comic" ? <Suspense fallback={<div className="p-8 text-sm text-muted">正在打开漫画工坊…</div>}><ComicPage /></Suspense> : null}
       {nav === "overview" ? <OverviewPage project={project} /> : null}
       {nav === "studio" ? (
         <Suspense

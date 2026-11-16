@@ -16,6 +16,7 @@
 # Local coding-agent state and internal development notes
 .agents/
 .codex/
+.opencode/
 /docs/README.md
 /docs/ARCHITECTURE.md
 /docs/DATA_MODEL.md
@@ -45,6 +46,7 @@ test-results/
 playwright-report/
 blob-report/
 playwright/.cache/
+playwright/.auth/
 
 # Rust / Cargo
 target/
@@ -62,6 +64,7 @@ src-tauri/.tauri/
 *.exe
 *.AppImage
 *.deb
+*.rpm
 *.z3-trace
 
 # Environment and secrets
@@ -88,11 +91,16 @@ src-tauri/.tauri/
 *.keychain-db-shm
 *.keychain-db-wal
 *.keychain-db-journal
+*.keyring
 secrets/
 signing/
 certificates/
 /model.json
+/comic-image.json
+/embedding-key.json
 /src-tauri/model.json
+/src-tauri/comic-image.json
+/src-tauri/embedding-key.json
 
 # Local databases and runtime data
 *.db
@@ -104,6 +112,9 @@ certificates/
 *.sqlite-journal
 *.sqlite-shm
 *.sqlite-wal
+*.sqlite3-journal
+*.sqlite3-shm
+*.sqlite3-wal
 data/local/
 
 # Local CanonWeave story projects
@@ -112,6 +123,10 @@ data/local/
 /exports/
 /backups/
 /story-project/
+/comic-project/
+/projects/
+# Generated panel images when a story project is created at the repository root.
+/assets/comic/
 
 # Logs and temporary files
 logs/
@@ -119,6 +134,15 @@ logs/
 tmp/
 temp/
 .cache/
+*.tmp
+*.pid
+
+# Native crash dumps can contain in-memory credentials.
+*.dmp
+/core
+/core.[0-9]*
+/src-tauri/core
+/src-tauri/core.[0-9]*
 
 # Test and coverage artifacts
 .nyc_output/

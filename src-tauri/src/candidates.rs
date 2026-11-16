@@ -969,6 +969,8 @@ pub fn accept(
             crate::craft::save_guide(&tx, project_id, content)?;
             project_id.to_string()
         }
+        "comic_storyboard" => crate::comic::apply_storyboard(&tx, project_id, &payload)?,
+        "comic_art" => crate::comic::select_art(&tx, project_id, payload.get("renderId").and_then(Value::as_str).unwrap_or_default())?,
         "wiki_edit" => crate::wiki::apply_confirmed_edit(&tx, project_id, &candidate)?,
         other => {
             return Err(AppError::Message(format!(

@@ -29,6 +29,7 @@ import {
   type NarrativeBlueprintEditInput,
   type AgentRunCreateInput,
   type StoryThreadInput,
+  type ComicImageConfigInput,
 } from "./bindings";
 
 export type {
@@ -145,6 +146,18 @@ export type {
   WorkflowPipeline,
 } from "./bindings";
 export type { CreateProjectInput, ModelConfigInput, ModelTestResult } from "./bindings";
+export type { ComicCast, ComicRender, ComicCheck, ComicImageConfig, EmbeddingCredentials } from "./bindings";
+// Rust normalizes serde defaults and validates finite geometry before storing or returning a comic.
+// The generated wire types also cover deserialization, where these fields may be omitted.
+type CompleteComic<T> = T extends (infer Item)[] ? CompleteComic<Item>[]
+  : T extends object ? { [Key in keyof T]-?: Key extends "selectedRenderId"
+    ? Exclude<T[Key], undefined> : CompleteComic<NonNullable<T[Key]>> }
+  : NonNullable<T>;
+export type ComicEpisode = CompleteComic<import("./bindings").ComicEpisode>;
+export type ComicPage = CompleteComic<import("./bindings").ComicPage>;
+export type ComicPanel = CompleteComic<import("./bindings").ComicPanel>;
+export type ComicBubble = CompleteComic<import("./bindings").ComicBubble>;
+export type ComicRect = CompleteComic<import("./bindings").ComicRect>;
 
 export const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -178,6 +191,24 @@ const browserModel: ModelConfig = {
 };
 
 export const ipc = {
+  comicEpisodes: () => guarded(async () => unwrap(await commands.comicEpisodes()) as ComicEpisode[]),
+  comicSave: (input: ComicEpisode) => guarded(async () => unwrap(await commands.comicEpisodeSave(input)) as ComicEpisode),
+  comicImageConfig: () => guarded(async () => commands.comicImageConfig()),
+  comicImageConfigSave: (input: ComicImageConfigInput) => guarded(async () => unwrap(await commands.comicImageConfigSave(input))),
+  comicImageTest: () => guarded(async () => unwrap(await commands.comicImageTest())),
+  embeddingCredentials: () => guarded(async () => unwrap(await commands.embeddingCredentialsGet())),
+  embeddingCredentialsSave: (useTextKey: boolean, apiKey: string | null) => guarded(async () => unwrap(await commands.embeddingCredentialsSave(useTextKey, apiKey))),
+  comicRenders: (episodeId: string) => guarded(async () => unwrap(await commands.comicRenders(episodeId))),
+  comicRender: (episodeId: string, panelId: string) => guarded(async () => unwrap(await commands.comicRenderStart(episodeId, panelId))),
+  comicRenderPage: (episodeId: string, pageId: string) => guarded(async () => unwrap(await commands.comicRenderPage(episodeId, pageId))),
+  comicCancel: (renderId: string) => guarded(async () => unwrap(await commands.comicRenderCancel(renderId))),
+  comicSelect: (renderId: string) => guarded(async () => unwrap(await commands.comicArtSelect(renderId)) as ComicEpisode),
+  comicAsset: (renderId: string) => guarded(async () => unwrap(await commands.comicAssetData(renderId))),
+  comicPreview: (input: ComicEpisode, pageId: string) => guarded(async () => unwrap(await commands.comicPreview(input, pageId))),
+  comicChecks: (episodeId: string) => guarded(async () => unwrap(await commands.comicChecks(episodeId))),
+  comicExport: (episodeId: string, format: "png" | "pdf") => guarded(async () => unwrap(await commands.comicExport(episodeId, format))),
+  comicStoryboard: (episodeId: string, pageCount: number, instruction: string) => guarded(async () => unwrap(await commands.comicStoryboardGenerate(episodeId, pageCount, instruction))),
+  comicImport: (episodeId: string, panelId: string, path: string) => guarded(async () => unwrap(await commands.comicArtImport(episodeId, panelId, path))),
   async projectState(): Promise<ProjectSnapshot | null> {
     if (!isTauri()) return null;
     return unwrap(await commands.projectState());
@@ -216,7 +247,7 @@ export const ipc = {
     embeddingAutoIndex: boolean;
     apiKey: string | null;
   }): Promise<ModelConfig> {
-    if (!isTauri()) return { ...browserModel, ...input, hasApiKey: Boolean(input.apiKey) };
+    if (!isTauri()) throw new Error("请在桌面应用中保存模型配置和 API Key");
     return unwrap(await commands.modelSave(input));
   },
   async modelTest() {

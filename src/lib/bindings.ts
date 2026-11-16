@@ -216,6 +216,24 @@ export const commands = {
 	storyThreadDelete: (id: string) => typedError<null, string>(__TAURI_INVOKE("story_thread_delete", { id })),
 	craftReport: () => typedError<CraftReport, string>(__TAURI_INVOKE("craft_report")),
 	workflowPipeline: () => typedError<WorkflowPipeline, string>(__TAURI_INVOKE("workflow_pipeline")),
+	comicEpisodes: () => typedError<ComicEpisode[], string>(__TAURI_INVOKE("comic_episodes")),
+	comicEpisodeSave: (input: ComicEpisode) => typedError<ComicEpisode, string>(__TAURI_INVOKE("comic_episode_save", { input })),
+	comicImageConfig: () => __TAURI_INVOKE<ComicImageConfig>("comic_image_config"),
+	comicImageConfigSave: (input: ComicImageConfigInput) => typedError<ComicImageConfig, string>(__TAURI_INVOKE("comic_image_config_save", { input })),
+	comicRenders: (episodeId: string) => typedError<ComicRender[], string>(__TAURI_INVOKE("comic_renders", { episodeId })),
+	comicRenderStart: (episodeId: string, panelId: string) => typedError<string, string>(__TAURI_INVOKE("comic_render_start", { episodeId, panelId })),
+	comicRenderCancel: (renderId: string) => typedError<null, string>(__TAURI_INVOKE("comic_render_cancel", { renderId })),
+	comicArtSelect: (renderId: string) => typedError<ComicEpisode, string>(__TAURI_INVOKE("comic_art_select", { renderId })),
+	comicAssetData: (renderId: string) => typedError<string, string>(__TAURI_INVOKE("comic_asset_data", { renderId })),
+	comicPreview: (input: ComicEpisode, pageId: string) => typedError<string, string>(__TAURI_INVOKE("comic_preview", { input, pageId })),
+	comicChecks: (episodeId: string) => typedError<ComicCheck[], string>(__TAURI_INVOKE("comic_checks", { episodeId })),
+	comicExport: (episodeId: string, format: string) => typedError<string[], string>(__TAURI_INVOKE("comic_export", { episodeId, format })),
+	comicStoryboardGenerate: (episodeId: string, pageCount: number, instruction: string) => typedError<Candidate, string>(__TAURI_INVOKE("comic_storyboard_generate", { episodeId, pageCount, instruction })),
+	comicArtImport: (episodeId: string, panelId: string, path: string) => typedError<null, string>(__TAURI_INVOKE("comic_art_import", { episodeId, panelId, path })),
+	comicRenderPage: (episodeId: string, pageId: string) => typedError<string[], string>(__TAURI_INVOKE("comic_render_page", { episodeId, pageId })),
+	embeddingCredentialsGet: () => typedError<EmbeddingCredentials, string>(__TAURI_INVOKE("embedding_credentials_get")),
+	embeddingCredentialsSave: (useTextKey: boolean, apiKey: string | null) => typedError<EmbeddingCredentials, string>(__TAURI_INVOKE("embedding_credentials_save", { useTextKey, apiKey })),
+	comicImageTest: () => typedError<ModelTestResult, string>(__TAURI_INVOKE("comic_image_test")),
 };
 
 /* Types */
@@ -524,6 +542,99 @@ export type ChatSessionCreateInput = {
 	parentSessionId: string | null,
 };
 
+export type ComicBubble = {
+	id?: string,
+	kind: string,
+	speaker: string,
+	text: string,
+	rect: ComicRect,
+	fontSize: number | null,
+	vertical?: boolean,
+	tailX: number | null,
+	tailY: number | null,
+};
+
+export type ComicCast = {
+	id: string,
+	name: string,
+	appearance: string,
+	outfit: string,
+};
+
+export type ComicCheck = {
+	severity: string,
+	pageId: string,
+	panelId: string,
+	message: string,
+};
+
+export type ComicEpisode = {
+	id?: string,
+	title: string,
+	script: string,
+	style: string,
+	readingDirection: string,
+	cast?: ComicCast[],
+	pages: ComicPage[],
+	revision?: number,
+	updatedAt?: string,
+};
+
+export type ComicImageConfig = {
+	baseUrl: string,
+	model: string,
+	size: string,
+	hasApiKey: boolean,
+};
+
+export type ComicImageConfigInput = {
+	baseUrl: string,
+	model: string,
+	size: string,
+	apiKey: string | null,
+};
+
+export type ComicPage = {
+	id?: string,
+	title: string,
+	hook: string,
+	panels: ComicPanel[],
+};
+
+export type ComicPanel = {
+	id?: string,
+	purpose: string,
+	shot: string,
+	description: string,
+	castIds?: string[],
+	rect: ComicRect,
+	cropX?: number | null,
+	cropY?: number | null,
+	zoom?: number | null,
+	bubbles?: ComicBubble[],
+	selectedRenderId?: string | null,
+};
+
+export type ComicRect = {
+	x: number | null,
+	y: number | null,
+	width: number | null,
+	height: number | null,
+};
+
+export type ComicRender = {
+	id: string,
+	episodeId: string,
+	panelId: string,
+	status: string,
+	inputHash: string,
+	model: string,
+	candidateId: string | null,
+	reviewStatus: string | null,
+	error: string,
+	createdAt: string,
+};
+
 export type CommunityReport = {
 	id: string,
 	level: number,
@@ -605,6 +716,11 @@ export type DraftAcceptResult = {
 	chapterId: string,
 	revisionId: string,
 	snapshotId: string,
+};
+
+export type EmbeddingCredentials = {
+	useTextKey: boolean,
+	hasApiKey: boolean,
 };
 
 export type EmbeddingIndexResult = {

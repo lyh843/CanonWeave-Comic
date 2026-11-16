@@ -12,6 +12,7 @@ import { useAppStore, type NavKey } from "@/stores/ui";
 
 const navKeys: NavKey[] = [
   "overview",
+  "comic",
   "studio",
   "agent",
   "seed",
@@ -93,7 +94,7 @@ export function OverviewPage({ project }: { project: ProjectSnapshot }) {
             <div>
               <h2 className="display text-[21px] text-ink">创作流水线</h2>
               <p className="mt-1 text-[12px] leading-6 text-muted">
-                先立契约与故事圣经，再定因果、卷章和每章的价值转变，最后起草与修订。阶段由项目数据自动推导。
+                故事与分话、角色与美术、分页分镜、绘制选稿、排字与成页。
               </p>
             </div>
             <div className="shrink-0 text-right">
@@ -198,10 +199,10 @@ export function OverviewPage({ project }: { project: ProjectSnapshot }) {
             <div className="mt-3 flex items-center justify-between text-[11px] text-muted">
               <span>数据只保存在本地 · schema v{project.project.schemaVersion}</span>
               <button
-                onClick={() => setNav("studio")}
+                onClick={() => setNav("comic")}
                 className="flex items-center gap-1 text-teal hover:underline"
               >
-                <Feather size={12} /> 进入正文
+                <Feather size={12} /> 进入漫画工坊
               </button>
             </div>
           </section>

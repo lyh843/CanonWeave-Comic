@@ -18,7 +18,23 @@ fn runtime_key(
     runtime: &embedding::EmbeddingRuntime,
 ) -> Result<Option<String>, String> {
     if runtime.requires_api_key() {
-        state.api_key().map_err(|error| error.to_string())
+        if state
+            .model_store
+            .embedding_credentials()
+            .map_err(|error| error.to_string())?
+            .use_text_key
+        {
+            state.api_key().map_err(|error| error.to_string())
+        } else {
+            let key = state
+                .embedding_keys
+                .get()
+                .map_err(|error| error.to_string())?;
+            key.ok_or_else(|| {
+                "请先保存独立的 Embedding API Key，或选择沿用文本 API Key".to_string()
+            })
+            .map(Some)
+        }
     } else {
         Ok(None)
     }
@@ -246,4 +262,48 @@ pub fn embedding_cancel_index(state: State<'_, AppState>) -> IpcResult<()> {
         flag.store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn embedding_uses_only_the_explicitly_selected_credential_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().to_path_buf());
+        state.api_keys.set("text-fixture-key".into()).unwrap();
+        state
+            .embedding_keys
+            .set("embedding-fixture-key".into())
+            .unwrap();
+        let config = crate::domain::ModelConfig {
+            embedding_mode: "api".into(),
+            embedding_model: Some("embed".into()),
+            ..Default::default()
+        };
+        let runtime = embedding::EmbeddingRuntime::from_config(&config).unwrap();
+        assert_eq!(
+            runtime_key(&state, &runtime).unwrap().as_deref(),
+            Some("text-fixture-key")
+        );
+        state
+            .model_store
+            .save_embedding_credentials(false, None)
+            .unwrap();
+        assert_eq!(
+            runtime_key(&state, &runtime).unwrap().as_deref(),
+            Some("embedding-fixture-key")
+        );
+        let local = embedding::EmbeddingRuntime::from_config(&crate::domain::ModelConfig {
+            embedding_mode: "local".into(),
+            embedding_model: Some("local-embed".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(runtime_key(&state, &local).unwrap().is_none());
+        std::fs::write(dir.path().join("embedding-key.json"), "{broken").unwrap();
+        assert!(runtime_key(&state, &runtime).is_err());
+        assert!(runtime_key(&state, &local).unwrap().is_none());
+    }
 }

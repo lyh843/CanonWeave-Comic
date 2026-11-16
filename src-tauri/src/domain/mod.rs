@@ -1,4 +1,5 @@
 pub mod style_types;
+pub mod comic_types;
 pub mod types;
 pub mod types_m1;
 pub mod types_m2;
@@ -12,6 +13,7 @@ pub mod types_m9;
 pub mod types_m10;
 
 pub use style_types::*;
+pub use comic_types::*;
 pub use types::*;
 pub use types_m1::*;
 pub use types_m2::*;

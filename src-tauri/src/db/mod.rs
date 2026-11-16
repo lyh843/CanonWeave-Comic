@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "init", include_str!("../../migrations/001_init.sql")),
@@ -58,6 +58,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "harness_craft",
         include_str!("../../migrations/011_harness_craft.sql"),
     ),
+    (12, "comic_studio", include_str!("../../migrations/012_comic_studio.sql")),
 ];
 
 pub fn open(path: &Path) -> AppResult<Connection> {
@@ -197,7 +198,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(schema, 11);
+        assert_eq!(schema, SCHEMA_VERSION as i32);
         let embedding_columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('embedding')

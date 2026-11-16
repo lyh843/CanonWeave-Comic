@@ -1,0 +1,670 @@
+import { expect, test, type Page } from "@playwright/test";
+
+async function mockComic(page: Page, hasProject = true) {
+  await page.addInitScript((hasProject: boolean) => {
+    const rect = { x: 0.05, y: 0.05, width: 0.43, height: 0.42 };
+    const panel = (id: string, x: number) => ({
+      id,
+      purpose: "建立雨夜的悬念",
+      shot: "wide",
+      description: "雨夜，一名邮差站在车站灯下，手中握着未署名的信。",
+      castIds: ["lin"],
+      rect: { ...rect, x },
+      bubbles: [],
+      selectedRenderId: null,
+    });
+    let document: any = {
+      id: "episode",
+      title: "第一话 · 雨夜来信",
+      script: "邮差在末班车离站前收到一封来自明天的信。",
+      style: "黑白漫画，清晰墨线和网点",
+      readingDirection: "rtl",
+      cast: [
+        {
+          id: "lin",
+          name: "林澈",
+          appearance: "黑色短发，左眉一道浅疤，清瘦青年",
+          outfit: "浅色邮差制服，斜挎邮包",
+        },
+      ],
+      pages: [
+        {
+          id: "page1",
+          title: "雨中的车站",
+          hook: "信封上的日期是明天",
+          panels: [panel("panel1", 0.52), panel("panel2", 0.05)],
+        },
+      ],
+      revision: 1,
+      updatedAt: "2026-11-13T08:00:00Z",
+    };
+    const jobs: any[] = [];
+    let config = {
+      baseUrl: "https://images.example/v1",
+      model: "qwen-image-3.0-pro",
+      size: "1024x1024",
+      hasApiKey: true,
+    };
+    let callbacks = 0;
+    const clone = (value: any) => JSON.parse(JSON.stringify(value));
+    let textConfig: any = {
+      baseUrl: "https://text.example/v1",
+      model: "text",
+      temperature: 0.8,
+      maxTokens: 4096,
+      embeddingMode: "off",
+      embeddingModel: null,
+      embeddingBaseUrl: null,
+      embeddingDimensions: null,
+      embeddingBatchSize: 32,
+      embeddingAutoIndex: false,
+      hasApiKey: true,
+    };
+    let embeddingCredentials = { useTextKey: true, hasApiKey: false };
+    const state = {
+      selected: false,
+      exported: "",
+      savedConfig: null as any,
+      savedTextConfig: null as any,
+      savedEmbeddingCredentials: null as any,
+      textKey: "stored-text-fixture",
+      imageKey: "stored-image-fixture",
+      embeddingKey: "",
+      textTestCalls: 0,
+      imageTestCalls: 0,
+      embeddingTestCalls: 0,
+      failTextSave: false,
+      failImageSave: false,
+      failEmbeddingSave: false,
+    };
+    (window as any).__comicState = state;
+    const canvas = window.document.createElement("canvas");
+    canvas.width = 256;
+    canvas.height = 320;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#f2f2f2";
+    ctx.fillRect(0, 0, 256, 320);
+    ctx.fillStyle = "#181818";
+    ctx.fillRect(0, 250, 256, 70);
+    ctx.fillRect(190, 30, 8, 250);
+    ctx.fillRect(170, 25, 48, 9);
+    ctx.strokeStyle = "#999";
+    ctx.lineWidth = 1;
+    for (let x = 0; x < 280; x += 14) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x - 60, 230);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(120, 115, 24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#111";
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.fillStyle = "#222";
+    ctx.beginPath();
+    ctx.arc(120, 106, 25, Math.PI, 0);
+    ctx.fill();
+    ctx.fillRect(98, 140, 45, 75);
+    ctx.fillRect(101, 210, 14, 48);
+    ctx.fillRect(130, 210, 14, 48);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(136, 160, 32, 22);
+    ctx.strokeRect(136, 160, 32, 22);
+    const artwork = canvas.toDataURL("image/png");
+    const preview = (doc: any, pageId: string) => {
+      const p = doc.pages.find((p: any) => p.id === pageId);
+      return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1700"><rect width="1200" height="1700" fill="white"/>${p.panels
+        .map((panel: any, i: number) => {
+          const r = panel.rect;
+          const x = r.x * 1200,
+            y = r.y * 1700,
+            w = r.width * 1200,
+            h = r.height * 1700;
+          return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#edf0f2" stroke="black" stroke-width="4"/>${panel.selectedRenderId ? `<image href="${artwork}" x="${x}" y="${y}" width="${w}" height="${h}" preserveAspectRatio="xMidYMid meet"/>` : `<text x="${x + 25}" y="${y + 50}" font-size="35">${i + 1}</text>`}${panel.bubbles.map((b: any) => `<rect x="${b.rect.x * 1200}" y="${b.rect.y * 1700}" width="${b.rect.width * 1200}" height="${b.rect.height * 1700}" fill="white" stroke="black"/><text x="${b.rect.x * 1200 + 15}" y="${b.rect.y * 1700 + 35}" font-size="${b.fontSize}">${b.text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</text>`).join("")}`;
+        })
+        .join("")}</svg>`;
+    };
+    (window as any).__TAURI_INTERNALS__ = {
+      transformCallback: (callback: any) => {
+        const id = ++callbacks;
+        (window as any)[`_${id}`] = callback;
+        return id;
+      },
+      unregisterCallback: () => {},
+      invoke: async (command: string, args: any = {}) => {
+        switch (command) {
+          case "model_get":
+            return clone(textConfig);
+          case "model_save": {
+            if (state.failTextSave) throw new Error("文本配置保存失败");
+            state.savedTextConfig = clone(args.input);
+            const { apiKey, ...values } = args.input;
+            if (apiKey) state.textKey = apiKey;
+            textConfig = {
+              ...textConfig,
+              ...values,
+              hasApiKey: !!state.textKey,
+            };
+            return clone(textConfig);
+          }
+          case "model_test":
+            state.textTestCalls++;
+            return {
+              ok: true,
+              message: "文本连接成功",
+              model: textConfig.model,
+              latencyMs: 10,
+            };
+          case "embedding_credentials_get":
+            return clone(embeddingCredentials);
+          case "embedding_credentials_save":
+            if (state.failEmbeddingSave) throw new Error("检索密钥保存失败");
+            state.savedEmbeddingCredentials = clone(args);
+            if (args.apiKey) state.embeddingKey = args.apiKey;
+            embeddingCredentials = {
+              useTextKey: args.useTextKey,
+              hasApiKey: !!state.embeddingKey,
+            };
+            return clone(embeddingCredentials);
+          case "embedding_status":
+            return { ready: 0, stale: 0, error: 0, otherModel: 0 };
+          case "embedding_test":
+            state.embeddingTestCalls++;
+            return {
+              ok: true,
+              message: "检索连接成功",
+              model: "embed",
+              latencyMs: 10,
+            };
+          case "project_state":
+            if (!hasProject) return null;
+            return {
+              project: {
+                id: "comic",
+                name: "雨夜来信",
+                rootPath: "/stories/rain",
+                mode: "idea",
+                activeBranchId: "main",
+                writingLanguage: "zh-CN",
+                schemaVersion: 12,
+                createdAt: "now",
+                updatedAt: "now",
+              },
+              counts: {
+                premises: 1,
+                sessions: 0,
+                pendingCandidates: jobs.filter(
+                  (j) => j.reviewStatus === "pending",
+                ).length,
+                chapters: 0,
+                entities: 1,
+                knowledgeEntries: 0,
+                openIssues: 0,
+                promises: 0,
+              },
+            };
+          case "branch_list":
+            return [
+              {
+                id: "main",
+                name: "主线",
+                parentBranchId: null,
+                status: "active",
+                createdAt: "now",
+                isCurrent: true,
+              },
+            ];
+          case "workflow_pipeline":
+            return { stages: [], activeKey: "comic_storyboard" };
+          case "craft_report":
+            return {
+              chapterCount: 0,
+              chaptersWithShift: 0,
+              chaptersWithHook: 0,
+              openThreads: 0,
+              checks: [],
+            };
+          case "comic_episodes":
+            return [clone(document)];
+          case "comic_episode_save":
+            document = {
+              ...clone(args.input),
+              id: args.input.id || "new",
+              revision: document.revision + 1,
+            };
+            return clone(document);
+          case "comic_renders":
+            return clone(jobs);
+          case "comic_checks":
+            return document.pages.flatMap((p: any) =>
+              p.panels
+                .filter((panel: any) => !panel.selectedRenderId)
+                .map((panel: any) => ({
+                  severity: "error",
+                  pageId: p.id,
+                  panelId: panel.id,
+                  message: "尚未选用画面",
+                })),
+            );
+          case "comic_preview":
+            return preview(args.input, args.pageId);
+          case "comic_image_config":
+            return config;
+          case "comic_image_config_save":
+            if (state.failImageSave) throw new Error("生图配置保存失败");
+            state.savedConfig = args.input;
+            if (args.input.apiKey) state.imageKey = args.input.apiKey;
+            config = {
+              baseUrl: args.input.baseUrl,
+              model: args.input.model,
+              size: args.input.size,
+              hasApiKey: !!state.imageKey,
+            };
+            return config;
+          case "comic_image_test":
+            state.imageTestCalls++;
+            return {
+              ok: true,
+              message: "生图服务已连接，尚未执行绘制",
+              model: config.model,
+              latencyMs: 10,
+            };
+          case "candidate_list":
+            return [];
+          case "comic_render_page": {
+            const panels = document.pages.find(
+              (p: any) => p.id === args.pageId,
+            ).panels;
+            const ids = [];
+            for (const panel of panels) {
+              if (
+                panel.selectedRenderId ||
+                jobs.some(
+                  (j) =>
+                    j.panelId === panel.id &&
+                    ["queued", "running", "ready"].includes(j.status),
+                )
+              )
+                continue;
+              const id = await (window as any).__TAURI_INTERNALS__.invoke(
+                "comic_render_start",
+                { episodeId: document.id, panelId: panel.id },
+              );
+              jobs.find((j) => j.id === id).status = "queued";
+              ids.push(id);
+            }
+            return ids;
+          }
+          case "comic_render_start": {
+            const id = `render-${jobs.length + 1}`;
+            const job = {
+              id,
+              episodeId: document.id,
+              panelId: args.panelId,
+              status: "running",
+              inputHash: "hash",
+              model: "qwen-image",
+              candidateId: `candidate-${id}`,
+              reviewStatus: "pending",
+              error: "",
+              createdAt: new Date().toISOString(),
+            };
+            jobs.unshift(job);
+            window.setTimeout(() => {
+              if (job.status === "running") job.status = "ready";
+            }, 80);
+            return id;
+          }
+          case "comic_render_cancel":
+            jobs.find((j) => j.id === args.renderId).status = "cancelled";
+            return null;
+          case "comic_asset_data":
+            return artwork;
+          case "candidate_accept": {
+            const job = jobs.find((j) => j.candidateId === args.id);
+            job.reviewStatus = "accepted";
+            document.pages
+              .flatMap((p: any) => p.panels)
+              .find((p: any) => p.id === job.panelId).selectedRenderId = job.id;
+            document.revision++;
+            state.selected = true;
+            return { candidate: {}, createdId: document.id };
+          }
+          case "candidate_reject":
+            jobs.find((j) => j.candidateId === args.id).reviewStatus =
+              "rejected";
+            return {};
+          case "comic_export":
+            if (
+              document.pages.some((p: any) =>
+                p.panels.some((panel: any) => !panel.selectedRenderId),
+              )
+            )
+              throw new Error("请先处理缺图");
+            state.exported = args.format;
+            return [`/stories/rain/exports/comic/page.${args.format}`];
+          case "plugin:event|listen":
+            return ++callbacks;
+          case "plugin:event|unlisten":
+            return null;
+          default:
+            throw new Error(`Unexpected command: ${command}`);
+        }
+      },
+    };
+    (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    };
+  }, hasProject);
+  await page.goto("/");
+  if (!hasProject) return;
+  await page.getByRole("button", { name: "漫画工坊", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "漫画工坊" })).toBeVisible();
+  await expect(page.getByAltText("雨中的车站")).toBeVisible();
+}
+
+test("comic artwork stays a candidate until the author selects it, then exports", async ({
+  page,
+}) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "选择第 1 格" }).click();
+  await page.getByRole("button", { name: "绘制这一格" }).click();
+  await expect(page.getByText("绘制中", { exact: true })).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__comicState.selected))
+    .toBe(false);
+  await expect(page.getByRole("button", { name: "确认选用" })).toBeVisible({
+    timeout: 10000,
+  });
+  await page.getByRole("button", { name: "确认选用" }).click();
+  await expect(page.getByText("已选用", { exact: true })).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__comicState.selected))
+    .toBe(true);
+  await expect(page.getByAltText("雨中的车站")).toHaveJSProperty(
+    "complete",
+    true,
+  );
+  await page.getByRole("button", { name: "选择第 2 格" }).click();
+  await page.getByRole("button", { name: "绘制这一格" }).click();
+  await expect(page.getByRole("button", { name: "确认选用" })).toBeVisible({
+    timeout: 10000,
+  });
+  await page.getByRole("button", { name: "确认选用" }).click();
+  await page.getByLabel("导出漫画").selectOption("png");
+  await expect(page.getByText(/已导出 1 个文件/)).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__comicState.exported))
+    .toBe("png");
+  await expect(page.getByLabel("漫画页面画布")).toHaveAttribute(
+    "aria-busy",
+    "false",
+  );
+  await expect
+    .poll(async () => {
+      const src = await page.getByAltText("雨中的车站").getAttribute("src");
+      return (decodeURIComponent(src ?? "").match(/<image /g) ?? []).length;
+    })
+    .toBe(2);
+  await expect(page.getByAltText("雨中的车站")).toHaveJSProperty(
+    "complete",
+    true,
+  );
+  await page.locator(".comic-inspector").evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  await page.screenshot({
+    path: "test-results/comic-desktop.png",
+    fullPage: true,
+  });
+});
+
+test("comic lettering, layout history, saving and unsaved navigation", async ({
+  page,
+}) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "选择第 1 格" }).click();
+  await page.getByRole("button", { name: "添加气泡" }).click();
+  await page.getByLabel("气泡文字").fill("这封信来自明天。");
+  await page.getByLabel("气泡字号").fill("24");
+  await page.getByLabel("竖排").check();
+  await expect(
+    page.getByText(/未保存/, { exact: false }).first(),
+  ).toBeVisible();
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "概览", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "漫画工坊" })).toBeVisible();
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "保存", exact: true }),
+  ).toBeDisabled();
+  await page.getByRole("button", { name: "返回分格" }).click();
+  await page.getByLabel("X %", { exact: true }).fill("40");
+  await expect(page.getByLabel("X %", { exact: true })).toHaveValue("40");
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect(page.getByLabel("X %", { exact: true })).toHaveValue("52");
+  await page.getByRole("button", { name: "重做", exact: true }).click();
+  await expect(page.getByLabel("X %", { exact: true })).toHaveValue("40");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByRole("button", { name: "概览", exact: true }).click();
+  await page.getByRole("button", { name: "漫画工坊", exact: true }).click();
+  await page.getByRole("button", { name: "选择第 1 格" }).click();
+  await expect(page.getByLabel("X %", { exact: true })).toHaveValue("40");
+  await page
+    .getByRole("button", { name: "这封信来自明天。", exact: true })
+    .click();
+  await expect(page.getByLabel("气泡文字")).toHaveValue("这封信来自明天。");
+});
+
+test("comic settings and narrow viewport remain usable", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockComic(page);
+  await page.getByRole("button", { name: "生图设置", exact: true }).click();
+  await page.getByLabel("生图模型名").fill("image-model");
+  await page.getByLabel("生图 API Key").fill("test-key-not-a-secret");
+  await page.getByRole("button", { name: "保存生图配置" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).__comicState.savedConfig.model),
+    )
+    .toBe("image-model");
+  await page.getByRole("button", { name: "选择第 1 格" }).click();
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  );
+  expect(overflow).toBe(false);
+  await page.screenshot({
+    path: "test-results/comic-mobile.png",
+    fullPage: true,
+  });
+});
+
+test("comic page batch shows queued jobs and permits cancellation", async ({
+  page,
+}) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "选择第 1 格" }).click();
+  await page.getByRole("button", { name: "绘制本页缺图" }).click();
+  await expect(page.getByText("排队中", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "绘制这一格" })).toBeDisabled();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(page.getByText("已取消", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "绘制这一格" })).toBeEnabled();
+});
+
+test("model settings expose and preserve independent text, image and embedding keys", async ({
+  page,
+}) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "模型与 API", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "模型与 API", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByLabel("文本 API Key", { exact: true })
+    .fill("text-only-fixture");
+  await page
+    .getByLabel("生图 API Key", { exact: true })
+    .fill("image-only-fixture");
+  await page.getByRole("button", { name: "保存文本配置" }).click();
+  await expect(page.getByLabel("文本 API Key", { exact: true })).toHaveValue(
+    "",
+  );
+  await expect(page.getByLabel("生图 API Key", { exact: true })).toHaveValue(
+    "image-only-fixture",
+  );
+  expect(
+    await page.evaluate(() => (window as any).__comicState.savedConfig),
+  ).toBeNull();
+  await page.getByRole("button", { name: "保存生图配置" }).click();
+  await expect(page.getByLabel("生图 API Key", { exact: true })).toHaveValue(
+    "",
+  );
+  await page.getByLabel("Embedding 模式", { exact: true }).selectOption("api");
+  await page.getByLabel("Embedding 模型", { exact: true }).fill("embed-model");
+  await page
+    .getByLabel("Embedding Base URL", { exact: true })
+    .fill("https://embedding.example/v1");
+  await page
+    .getByLabel("Embedding 凭据", { exact: true })
+    .selectOption("independent");
+  await page
+    .getByLabel("Embedding API Key", { exact: true })
+    .fill("embedding-only-fixture");
+  await page.getByRole("button", { name: "保存检索配置" }).click();
+  await expect(
+    page.getByText("Embedding 配置已保存", { exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => {
+      const s = (window as any).__comicState;
+      return { text: s.textKey, image: s.imageKey, embedding: s.embeddingKey };
+    }),
+  ).toEqual({
+    text: "text-only-fixture",
+    image: "image-only-fixture",
+    embedding: "embedding-only-fixture",
+  });
+  await expect(
+    page.getByLabel("Embedding API Key", { exact: true }),
+  ).toHaveValue("");
+  await page.getByRole("button", { name: "检查生图连接" }).click();
+  await expect(page.getByText(/生图服务已连接，尚未执行绘制/)).toBeVisible();
+  await page.getByRole("button", { name: "漫画工坊", exact: true }).click();
+  await page.getByRole("button", { name: "模型与 API", exact: true }).click();
+  await expect(page.getByText("文本密钥已保存", { exact: true })).toBeVisible();
+  await expect(page.getByText("生图密钥已保存", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Embedding 凭据", { exact: true })).toHaveValue(
+    "independent",
+  );
+  await expect(page.getByLabel("文本 API Key", { exact: true })).toHaveValue(
+    "",
+  );
+  await expect(page.getByLabel("生图 API Key", { exact: true })).toHaveValue(
+    "",
+  );
+  await page.locator("main").evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  await page.screenshot({
+    path: "test-results/model-settings-desktop.png",
+    fullPage: true,
+  });
+});
+
+test("failed configuration saves never test an older credential", async ({
+  page,
+}) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "模型与 API", exact: true }).click();
+  await page.evaluate(() => {
+    const s = (window as any).__comicState;
+    s.failTextSave = true;
+    s.failImageSave = true;
+  });
+  await page
+    .getByLabel("文本 API Key", { exact: true })
+    .fill("new-text-fixture");
+  await page.getByRole("button", { name: "测试文本连接" }).click();
+  await expect(
+    page.getByText("文本配置保存失败", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "检查生图连接" }).click();
+  await expect(
+    page.getByText("生图配置保存失败", { exact: true }),
+  ).toBeVisible();
+  await page.evaluate(() => {
+    const s = (window as any).__comicState;
+    s.failTextSave = false;
+    s.failEmbeddingSave = true;
+  });
+  await page.getByLabel("Embedding 模式", { exact: true }).selectOption("api");
+  await page.getByLabel("Embedding 模型", { exact: true }).fill("embed-model");
+  await page
+    .getByLabel("Embedding 凭据", { exact: true })
+    .selectOption("independent");
+  await page
+    .getByLabel("Embedding API Key", { exact: true })
+    .fill("new-embedding-fixture");
+  await page
+    .getByRole("button", { name: "测试 Embedding", exact: true })
+    .click();
+  await expect(
+    page.getByText("检索密钥保存失败", { exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => {
+      const s = (window as any).__comicState;
+      return [s.textTestCalls, s.imageTestCalls, s.embeddingTestCalls];
+    }),
+  ).toEqual([0, 0, 0]);
+  await expect(page.getByLabel("文本 API Key", { exact: true })).toHaveValue(
+    "new-text-fixture",
+  );
+  await expect(
+    page.getByLabel("Embedding API Key", { exact: true }),
+  ).toHaveValue("new-embedding-fixture");
+});
+
+test("all model keys can be configured before creating a project", async ({
+  page,
+}) => {
+  await mockComic(page, false);
+  await page.getByPlaceholder("例如：雨夜的第七封信").fill("未创建的漫画项目");
+  await page.getByRole("button", { name: "模型与 API", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByLabel("文本 API Key", { exact: true }),
+  ).toBeVisible();
+  await dialog
+    .getByLabel("生图 API Key", { exact: true })
+    .fill("before-project-fixture");
+  await dialog.getByRole("button", { name: "保存生图配置" }).click();
+  await expect(
+    dialog.getByText("生图配置已保存", { exact: true }),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(page.getByPlaceholder("例如：雨夜的第七封信")).toHaveValue(
+    "未创建的漫画项目",
+  );
+});
+
+test("model settings fit a narrow viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockComic(page);
+  await page.getByRole("button", { name: "模型与 API", exact: true }).click();
+  await expect(page.getByLabel("生图 API Key", { exact: true })).toBeAttached();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    ),
+  ).toBe(false);
+  await page.screenshot({
+    path: "test-results/model-settings-mobile.png",
+    fullPage: true,
+  });
+});

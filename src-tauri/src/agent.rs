@@ -2182,6 +2182,31 @@ pub fn next_actions(conn: &Connection, project_id: &str) -> AppResult<Vec<AgentN
         });
     }
 
+    if !crate::comic::list(conn, project_id)?.is_empty() {
+        let pipeline = crate::craft::pipeline(conn, project_id)?;
+        if let Some(stage) = pipeline.stages.iter().find(|stage| {
+            stage.key.starts_with("comic_") && stage.status != "done" && stage.status != "optional"
+        }) {
+            actions.push(AgentNextAction {
+                key: stage.key.clone(),
+                label: stage.label.clone(),
+                description: stage.detail.clone(),
+                prompt: stage.prompt.clone(),
+                action: "chat".into(),
+                priority: 1,
+            });
+        } else {
+            actions.push(AgentNextAction {
+                key: "comic-review".into(),
+                label: "复核漫画成页".into(),
+                description: "检查当前话的文字溢出、过期画面和分镜节奏。".into(),
+                prompt: "用 comic_read 读取漫画话，逐话调用 comic_check，汇报待修订页格。".into(),
+                action: "chat".into(),
+                priority: 1,
+            });
+        }
+        return Ok(actions);
+    }
     let premise = crate::seed::list(conn, project_id)?.into_iter().next();
     let blueprint_current = crate::blueprint::current(conn, project_id)?;
     let blueprint_candidate = crate::blueprint::candidate(conn, project_id)?;

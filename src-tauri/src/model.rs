@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::{
-    domain::{ModelConfig, ModelConfigInput, ModelTestResult},
+    domain::{EmbeddingCredentials, ModelConfig, ModelConfigInput, ModelTestResult},
     error::{AppError, AppResult},
 };
 
-const KEYRING_SERVICE: &str = "com.canonweave.app";
-const KEYRING_ACCOUNT: &str = "openai-compatible-api-key";
+pub(crate) const KEYRING_SERVICE: &str = "com.canonweave.app";
+pub(crate) const TEXT_KEY_ACCOUNT: &str = "openai-compatible-api-key";
+pub(crate) const EMBEDDING_KEY_ACCOUNT: &str = "embedding-api-key";
+pub(crate) const IMAGE_KEY_ACCOUNT: &str = "comic-image-api-key";
 const CONFIG_FILE: &str = "model.json";
 
 #[derive(Default)]
@@ -21,24 +23,29 @@ struct ApiKeyCacheState {
 
 pub struct ApiKeyCache {
     state: Mutex<ApiKeyCacheState>,
+    account: &'static str,
 }
 
 impl Default for ApiKeyCache {
     fn default() -> Self {
-        Self {
-            state: Mutex::new(ApiKeyCacheState::default()),
-        }
+        Self::for_account(TEXT_KEY_ACCOUNT)
     }
 }
 
 impl ApiKeyCache {
+    pub fn for_account(account: &'static str) -> Self {
+        Self {
+            state: Mutex::new(ApiKeyCacheState::default()),
+            account,
+        }
+    }
     pub fn get(&self) -> AppResult<Option<String>> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| AppError::Message("API Key 缓存锁已损坏".into()))?;
         if !state.loaded {
-            state.value = load_api_key()?;
+            state.value = load_api_key_for(self.account)?;
             state.loaded = true;
         }
         Ok(state.value.clone())
@@ -60,6 +67,38 @@ pub struct ModelStore {
 }
 
 impl ModelStore {
+    pub fn embedding_credentials(&self) -> AppResult<EmbeddingCredentials> {
+        match std::fs::read_to_string(self.path.with_file_name("embedding-key.json")) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|_| {
+                AppError::Message("Embedding 凭据配置损坏，请在模型与 API 中重新保存".into())
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(EmbeddingCredentials::default())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save_embedding_credentials(
+        &self,
+        use_text_key: bool,
+        api_key: Option<&str>,
+    ) -> AppResult<EmbeddingCredentials> {
+        let mut config = self.embedding_credentials().unwrap_or_default();
+        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            save_api_key_for(EMBEDDING_KEY_ACCOUNT, key)?;
+            config.has_api_key = true;
+        }
+        config.use_text_key = use_text_key;
+        let path = self.path.with_file_name("embedding-key.json");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&config)?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(config)
+    }
     pub fn new(config_dir: &Path) -> Self {
         Self {
             path: config_dir.join(CONFIG_FILE),
@@ -138,20 +177,35 @@ impl ModelStore {
 }
 
 pub fn save_api_key(key: &str) -> AppResult<()> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
-        .map_err(|e| AppError::Message(format!("无法访问系统钥匙串：{e}")))?;
-    entry
-        .set_password(key)
-        .map_err(|e| AppError::Message(format!("写入系统钥匙串失败：{e}")))
+    save_api_key_for(TEXT_KEY_ACCOUNT, key)
 }
 
-fn load_api_key() -> AppResult<Option<String>> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
-        .map_err(|e| AppError::Message(format!("无法访问系统钥匙串：{e}")))?;
+pub(crate) fn keyring_failure(operation: &str, error: keyring::Error) -> AppError {
+    let guidance = match error {
+        keyring::Error::NoStorageAccess(_) => "系统钥匙串已锁定或当前会话没有访问权限，请在桌面钥匙串中完成初始化或解锁后重试。",
+        #[cfg(target_os = "linux")]
+        keyring::Error::PlatformFailure(_) => "当前 Linux 会话无法访问 Secret Service（org.freedesktop.secrets）。请安装并启动 GNOME Keyring 等系统钥匙串服务，并与应用使用同一桌面登录会话。Ubuntu/Debian：sudo apt install gnome-keyring libsecret-tools，安装后重新登录。",
+        keyring::Error::NoEntry => "未找到已保存的密钥，请在模型与 API 中重新保存。",
+        _ => "系统安全存储无法完成操作，请检查系统钥匙串的状态和应用访问权限后重试。",
+    };
+    AppError::Message(format!("{operation}系统钥匙串失败：{guidance}"))
+}
+
+fn save_api_key_for(account: &str, key: &str) -> AppResult<()> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, account)
+        .map_err(|error| keyring_failure("访问", error))?;
+    entry
+        .set_password(key)
+        .map_err(|error| keyring_failure("写入", error))
+}
+
+fn load_api_key_for(account: &str) -> AppResult<Option<String>> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, account)
+        .map_err(|error| keyring_failure("访问", error))?;
     match entry.get_password() {
         Ok(key) => Ok(Some(key)),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(AppError::Message(format!("读取系统钥匙串失败：{e}"))),
+        Err(error) => Err(keyring_failure("读取", error)),
     }
 }
 
@@ -323,5 +377,78 @@ mod tests {
         assert!(loaded.embedding_auto_index);
         let raw = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
         assert!(!raw.contains("api_key"));
+    }
+
+    #[test]
+    fn service_credentials_have_independent_accounts_and_caches() {
+        assert_ne!(TEXT_KEY_ACCOUNT, IMAGE_KEY_ACCOUNT);
+        assert_ne!(TEXT_KEY_ACCOUNT, EMBEDDING_KEY_ACCOUNT);
+        assert_ne!(IMAGE_KEY_ACCOUNT, EMBEDDING_KEY_ACCOUNT);
+        let text = ApiKeyCache::default();
+        let embedding = ApiKeyCache::for_account(EMBEDDING_KEY_ACCOUNT);
+        text.set("text-fixture-key".into()).unwrap();
+        embedding.set("embedding-fixture-key".into()).unwrap();
+        assert_eq!(text.get().unwrap().as_deref(), Some("text-fixture-key"));
+        assert_eq!(
+            embedding.get().unwrap().as_deref(),
+            Some("embedding-fixture-key")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path());
+        assert!(store.embedding_credentials().unwrap().use_text_key);
+        store.save_embedding_credentials(false, None).unwrap();
+        let reopened = ModelStore::new(dir.path());
+        assert!(!reopened.embedding_credentials().unwrap().use_text_key);
+        let raw = std::fs::read_to_string(dir.path().join("embedding-key.json")).unwrap();
+        assert!(!raw.contains("fixture-key"));
+        assert!(!raw.contains("\"apiKey\""));
+        std::fs::write(dir.path().join("embedding-key.json"), "{broken").unwrap();
+        assert!(reopened.embedding_credentials().is_err());
+        reopened.save_embedding_credentials(false, None).unwrap();
+        assert!(!reopened.embedding_credentials().unwrap().use_text_key);
+    }
+
+    #[test]
+    fn keyring_errors_give_recovery_steps_without_echoing_platform_details() {
+        let error = keyring::Error::PlatformFailure(Box::new(std::io::Error::other(
+            "org.freedesktop.secrets missing; private-test-marker",
+        )));
+        let message = keyring_failure("写入", error).to_string();
+        assert!(message.contains("写入系统钥匙串失败"));
+        assert!(!message.contains("private-test-marker"));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(message.contains("Secret Service"));
+            assert!(message.contains("gnome-keyring"));
+        }
+        let locked = keyring_failure(
+            "读取",
+            keyring::Error::NoStorageAccess(Box::new(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            ))),
+        )
+        .to_string();
+        assert!(locked.contains("解锁"));
+    }
+
+    #[test]
+    #[ignore = "requires an available and unlocked system keyring"]
+    fn system_keyring_roundtrip() {
+        let account = format!("verification-{}", uuid::Uuid::new_v4());
+        let entry = keyring::Entry::new("com.canonweave.keyring-verification", &account).unwrap();
+        entry
+            .set_password("public-disposable-verification-value")
+            .expect("system keyring write failed");
+        let read = entry.get_password();
+        let cleanup = entry.delete_credential();
+        assert!(
+            matches!(read,Ok(value) if value=="public-disposable-verification-value"),
+            "system keyring readback failed"
+        );
+        assert!(
+            cleanup.is_ok(),
+            "system keyring verification item cleanup failed"
+        );
+        assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
     }
 }

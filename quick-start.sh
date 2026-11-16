@@ -30,7 +30,7 @@ require_command() {
 printf '\nCanonWeave · 检查运行环境\n'
 require_command node "Node.js 20.19+ 或 22.12+"
 require_command npm "npm"
-require_command cargo "Rust 1.77+"
+require_command cargo "Rust 1.90+"
 
 node -e '
   const [major, minor] = process.versions.node.split(".").map(Number);

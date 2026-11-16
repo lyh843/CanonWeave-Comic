@@ -31,10 +31,12 @@
     "@tauri-apps/plugin-dialog": "^2.4.2",
     "codemirror": "^6.0.2",
     "cytoscape": "^3.33.1",
+    "konva": "^10.9.1",
     "lucide-react": "^0.468.0",
     "markdown-to-jsx": "^7.7.17",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
+    "react-konva": "^19.3.2",
     "zustand": "^5.0.8"
   },
   "devDependencies": {

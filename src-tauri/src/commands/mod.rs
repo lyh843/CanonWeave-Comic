@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod comic;
 pub mod blueprint;
 pub mod candidates;
 pub mod chat;
@@ -27,6 +28,7 @@ pub mod voice;
 pub mod wiki;
 
 pub use agent::*;
+pub use comic::*;
 pub use blueprint::*;
 pub use candidates::*;
 pub use chat::*;

@@ -80,6 +80,24 @@ pub fn registry() -> Vec<HarnessTool> {
     };
     vec![
         HarnessTool {
+            name: "comic_read",
+            description: "读取漫画工作室。未传 episodeId 时列出当前分支的漫画话及 ID；传入后读取脚本、角色视觉档案和页面摘要，传 pageId 可读取完整页面分镜。",
+            tier: Tier::Read,
+            schema: json!({"type":"object","properties":{"episodeId":{"type":"string"},"pageId":{"type":"string"}}}),
+        },
+        HarnessTool {
+            name: "comic_check",
+            description: "检查一话已保存分镜的缺图、画面过期、分格重叠和文字溢出。返回具体页格 ID。这是结构检查，不是看图审核。",
+            tier: Tier::Read,
+            schema: json!({"type":"object","properties":{"episodeId":{"type":"string"}},"required":["episodeId"]}),
+        },
+        HarnessTool {
+            name: "propose_comic_page",
+            description: "提出漫画页面候选。先 comic_read 读取当前 revision 和角色 ID。pageId 存在时替换该页，否则追加新页。page 包含 title、hook、panels；每格必须有 purpose、shot、description、castIds、rect（整页 0–1 的 x/y/width/height）、bubbles。气泡包含 kind（speech/thought/narration/sfx）、speaker、text、rect、fontSize（12–80）、vertical、tailX、tailY。修改已有格时保留其 id。不得选用画面、调用生图或代替作者确认。",
+            tier: Tier::Propose,
+            schema: json!({"type":"object","properties":{"episodeId":{"type":"string"},"baseRevision":{"type":"integer"},"pageId":{"type":"string"},"page":{"type":"object","properties":{"title":{"type":"string"},"hook":{"type":"string"},"panels":{"type":"array","items":{"type":"object"}}},"required":["title","hook","panels"]}},"required":["episodeId","baseRevision","page"]}),
+        },
+        HarnessTool {
             name: "list_paths",
             description: "列出项目虚拟目录。从 / 开始可以看到守则、种子卡、蓝本、大纲、章节、人物、设定、知识、伏笔、线程、时间线、审计、候选和流水线。",
             tier: Tier::Read,
@@ -484,7 +502,9 @@ pub fn system_prompt(conn: &Connection, project_id: &str, mode: &str) -> AppResu
         .collect::<Vec<_>>()
         .join("\n");
     let mut prompt = format!(
-        r#"你是 CanonWeave 的写作 Agent，协助作者经营长篇小说或游戏剧情项目《{project_name}》。你像编码 Agent 管理代码仓库一样管理故事：先读资料，再提出可审阅的变更。
+        r#"你是 CanonWeave 漫画工作室的创作 Agent，协助作者制作分页漫画《{project_name}》。你像编码 Agent 管理代码仓库一样管理故事：先读资料，再提出可审阅的变更。
+
+漫画生产流程：故事与分话 → 角色外观与服装 → 每话脚本 → 分页分格 → 作者确认分镜 → 绘制与选稿 → 气泡排字 → 成页检查与导出。用 comic_read 读取漫画话和具体页面，用 propose_comic_page 提出页面候选，用 comic_check 做结构检查。生图和选稿由作者在漫画工坊操作；不能声称已绘制或已视觉审核。每格一个可画动作，控制对白密度，照顾阅读方向、景别切换和翻页悬念。不要强制作者先写完整小说正文才能制作漫画。角色一致性目前依赖视觉档案中的文字描述，不得声称已有参考图约束。
 
 ## 工作纪律
 1. 先看后写：回答设定问题、评价章节或提出修改前，用 list_paths / read_path / search 读取相关资料。不要凭记忆编造项目内容；查不到就明说“项目中尚无记录”。
@@ -500,7 +520,7 @@ pub fn system_prompt(conn: &Connection, project_id: &str, mode: &str) -> AppResu
 9. 收尾用中文简洁汇报：读了什么、提出了哪些候选（不是“已完成修改”）、还缺什么。最后一行写“下一步：”加一个具体可执行的动作。
 
 ## 构建故事圣经
-- 长篇作品的地基要庞大而严谨：完整的能力体系（多阶位、每阶代价、边界、克制、社会影响）、6 个以上相互咬合的势力（含中立方与隐藏势力）、10 个以上有动机、秘密与错误信念的人物、跨时代且留下后果的历史、对手正在推进的暗线计划。
+- 故事地基按漫画篇幅建立：先确定核心人物、对抗、视觉辨识度和必要规则。短篇不强制庞大群像与势力数量；长篇再逐步补充能力代价、势力张力和历史因果。
 - 推荐路径：确认种子卡 → generate_blueprint（默认 epic，会分层构建并自我审查）→ 作者在确认卡中确认蓝本 → sync_blueprint 把故事圣经落入人物页、知识库与时间线。
 - 作者想逐块打磨时，按“世界规律/能力体系 → 势力 → 人物 → 暗线”的顺序，一次深挖一块：先读已有资料，再成组提出候选。能力体系用 knowledge_entry 的 power 域，势力用 faction 域，世界规则用 worldrule 域，地点用 environment，物品用 item。
 - 每个设定都做压力测试：为什么最强者不直接用它解决一切？为什么这个势力至今没赢也没被消灭？答案要写进设定。
@@ -680,6 +700,9 @@ pub fn execute(ctx: &ToolContext<'_>, call: &ToolCall) -> ToolOutcome {
         return ToolOutcome::error("该工具需要由命令层异步执行");
     }
     let result = match tool.name {
+        "comic_read" => comic_read(ctx, &args),
+        "comic_check" => comic_check(ctx, &args),
+        "propose_comic_page" => propose_comic_page(ctx, &args),
         "list_paths" => list_paths(ctx, &args),
         "read_path" => read_path(ctx, &args),
         "search" => search(ctx, &args),
@@ -707,6 +730,43 @@ pub fn execute(ctx: &ToolContext<'_>, call: &ToolCall) -> ToolOutcome {
     }
 }
 
+fn comic_read(ctx: &ToolContext<'_>, args: &Value) -> AppResult<ToolOutcome> {
+    let value = if let Some(eid)=args["episodeId"].as_str() {
+        let doc=crate::comic::get(ctx.conn,ctx.project_id,eid)?;
+        if let Some(page_id)=args["pageId"].as_str() {
+            let page=doc.pages.iter().find(|page| page.id==page_id).ok_or_else(|| AppError::Message("找不到漫画页".into()))?;
+            json!({"episodeId":doc.id,"revision":doc.revision,"style":doc.style,"readingDirection":doc.reading_direction,"cast":doc.cast,"page":page})
+        } else {
+            let pages:Vec<_>=doc.pages.iter().map(|p| json!({"id":p.id,"title":p.title,"hook":p.hook,"panels":p.panels.len()})).collect();
+            json!({"episodeId":doc.id,"title":doc.title,"revision":doc.revision,"script":doc.script,"style":doc.style,"readingDirection":doc.reading_direction,"cast":doc.cast,"pages":pages})
+        }
+    } else {
+        let docs:Vec<_>=crate::comic::list(ctx.conn,ctx.project_id)?.iter().map(|d| json!({"id":d.id,"title":d.title,"revision":d.revision,"pages":d.pages.len()})).collect();
+        json!({"episodes":docs})
+    };
+    Ok(ToolOutcome::ok(value.to_string(),"读取漫画分镜"))
+}
+
+fn comic_check(ctx: &ToolContext<'_>, args: &Value) -> AppResult<ToolOutcome> {
+    let doc=crate::comic::get(ctx.conn,ctx.project_id,args["episodeId"].as_str().unwrap_or_default())?;
+    let checks=crate::comic::checks(ctx.conn,ctx.project_id,&doc)?;
+    Ok(ToolOutcome::ok(serde_json::to_string(&checks)?,format!("漫画成页检查：{} 项",checks.len())))
+}
+
+fn propose_comic_page(ctx: &ToolContext<'_>, args: &Value) -> AppResult<ToolOutcome> {
+    let mut doc=crate::comic::get(ctx.conn,ctx.project_id,args["episodeId"].as_str().unwrap_or_default())?;
+    if args["baseRevision"].as_i64()!=Some(doc.revision as i64) { return Err(AppError::Message("分镜版本已变化，请先重新读取".into())); }
+    let mut page:crate::domain::ComicPage=serde_json::from_value(args["page"].clone())?;
+    if let Some(page_id)=args["pageId"].as_str() {
+        let target=doc.pages.iter_mut().find(|p| p.id==page_id).ok_or_else(|| AppError::Message("找不到待修改漫画页".into()))?;
+        page.id=target.id.clone(); *target=page;
+    } else { page.id.clear(); doc.pages.push(page); }
+    crate::comic::normalize(&mut doc);
+    let candidate=crate::comic::propose_storyboard(ctx.conn,ctx.project_id,&doc)?;
+    link_candidate(ctx,&candidate.id)?;
+    Ok(ToolOutcome { content:format!("已提出漫画页面候选 {}，等待作者确认。",candidate.id),summary:"漫画页面候选待确认".into(),candidate_ids:vec![candidate.id],..ToolOutcome::default() })
+}
+
 fn segments(path: &str) -> Vec<String> {
     path.trim()
         .trim_matches('/')
@@ -722,7 +782,8 @@ fn chapter_number(segment: &str) -> Option<i32> {
     digits.parse().ok()
 }
 
-const ROOT_ENTRIES: [(&str, &str); 14] = [
+const ROOT_ENTRIES: [(&str, &str); 15] = [
+    ("漫画", "漫画话、脚本、角色视觉档案与分页分镜"),
     ("守则", "作者守则：长期有效的写作规则"),
     ("种子卡", "创作契约：一句话故事、冲突、主题与结局意图"),
     ("蓝本", "叙事蓝本：核心戏剧问题、人物势力规则与因果链"),
@@ -744,6 +805,7 @@ fn list_paths(ctx: &ToolContext<'_>, args: &Value) -> AppResult<ToolOutcome> {
     let parts = segments(path);
     let (conn, pid) = (ctx.conn, ctx.project_id);
     let lines: Vec<String> = match parts.first().map(String::as_str) {
+        Some("漫画") => crate::comic::list(conn,pid)?.iter().map(|doc| format!("/漫画/{} — {}，{} 页，版本 {}",doc.id,doc.title,doc.pages.len(),doc.revision)).collect(),
         None => ROOT_ENTRIES
             .iter()
             .map(|(name, note)| format!("/{name}  — {note}"))
@@ -862,6 +924,10 @@ fn read_path(ctx: &ToolContext<'_>, args: &Value) -> AppResult<ToolOutcome> {
         return list_paths(ctx, args);
     };
     let content = match (head, parts.get(1).map(String::as_str)) {
+        ("漫画", eid) => {
+            let args=if let Some(eid)=eid { json!({"episodeId":eid}) } else { json!({}) };
+            comic_read(ctx,&args)?.content
+        },
         ("守则", _) => {
             let guide = crate::craft::guide(conn, pid)?;
             if guide.content.trim().is_empty() {
@@ -2618,6 +2684,7 @@ pub fn workspace_paths(conn: &Connection, project_id: &str) -> AppResult<Vec<Str
     for chapter in crate::scenes::chapters(conn, project_id)? {
         paths.push(format!("/章节/{}", chapter.number));
     }
+    for episode in crate::comic::list(conn,project_id)? { paths.push(format!("/漫画/{}",episode.id)); }
     for entity in crate::entities::list(conn, project_id, None)? {
         let folder = if entity.entity_type == "character" {
             "人物"

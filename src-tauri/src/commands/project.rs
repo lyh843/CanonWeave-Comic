@@ -27,6 +27,10 @@ pub fn project_create(
 #[specta::specta]
 pub fn project_open(state: State<'_, AppState>, root_path: String) -> IpcResult<ProjectSnapshot> {
     let loaded = project::open(std::path::Path::new(&root_path)).map_err(|e| e.to_string())?;
+    {
+        let active:Vec<_>=state.cancellations.lock().map_err(|_| "取消状态锁已损坏".to_string())?.keys().cloned().collect();
+        crate::comic::recover_jobs(&loaded.conn,&loaded.summary.id,&active).map_err(|e| e.to_string())?;
+    }
     let snapshot = project::snapshot(&loaded).map_err(|e| e.to_string())?;
     let mut guard = state
         .project

@@ -1,6 +1,6 @@
 import leafSprig from "@/assets/leaf-sprig.png";
 import { BrandMark } from "@/components/BrandMark";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowRight,
@@ -12,9 +12,16 @@ import {
   Sparkles,
   Unplug,
   Wand2,
+  Settings2,
 } from "lucide-react";
-import { Button, Field, Input } from "@/components/ui";
-import { ipc, isTauri, type ModelConfig, type ProjectSnapshot } from "@/lib/ipc";
+import { Button, Field, Input, Modal } from "@/components/ui";
+import { ModelSettingsPage } from "@/features/canon/CanonPage";
+import {
+  ipc,
+  isTauri,
+  type ModelConfig,
+  type ProjectSnapshot,
+} from "@/lib/ipc";
 
 type Props = {
   model: ModelConfig | null;
@@ -48,20 +55,40 @@ export function Onboarding({ model, onProject, onModel }: Props) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
   const [mode, setMode] = useState("idea");
-  const [baseUrl, setBaseUrl] = useState(model?.baseUrl ?? "https://api.openai.com/v1");
+  const [baseUrl, setBaseUrl] = useState(
+    model?.baseUrl ?? "https://api.openai.com/v1",
+  );
   const [modelName, setModelName] = useState(model?.model ?? "gpt-4o-mini");
   const [apiKey, setApiKey] = useState("");
   const [testing, setTesting] = useState(false);
-  const [testMessage, setTestMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testMessage, setTestMessage] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
+  useEffect(() => {
+    if (model) {
+      setBaseUrl(model.baseUrl);
+      setModelName(model.model);
+      setApiKey("");
+      setTestMessage(null);
+    }
+  }, [model]);
 
   const chooseDirectory = async () => {
     if (!isTauri()) {
-      setError("浏览器预览不能调用系统目录选择器，请直接填写路径，或使用桌面应用。");
+      setError(
+        "浏览器预览不能调用系统目录选择器，请直接填写路径，或使用桌面应用。",
+      );
       return;
     }
-    const selected = await open({ directory: true, multiple: false, title: "选择项目目录" });
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "选择项目目录",
+    });
     if (typeof selected === "string") setRootPath(selected);
   };
 
@@ -92,7 +119,10 @@ export function Onboarding({ model, onProject, onModel }: Props) {
       const result = await ipc.modelTest();
       setTestMessage({ ok: result.ok, text: result.message });
     } catch (e) {
-      setTestMessage({ ok: false, text: e instanceof Error ? e.message : String(e) });
+      setTestMessage({
+        ok: false,
+        text: e instanceof Error ? e.message : String(e),
+      });
     } finally {
       setTesting(false);
     }
@@ -130,7 +160,8 @@ export function Onboarding({ model, onProject, onModel }: Props) {
     }
   };
 
-  const canCreate = name.trim().length > 0 && rootPath.trim().length > 0 && !busy;
+  const canCreate =
+    name.trim().length > 0 && rootPath.trim().length > 0 && !busy;
 
   return (
     <div className="flex h-full min-h-0">
@@ -144,8 +175,12 @@ export function Onboarding({ model, onProject, onModel }: Props) {
           <div className="mb-16 flex items-center gap-3">
             <BrandMark size={40} />
             <div>
-              <div className="text-[15px] font-semibold tracking-wide text-ink">CanonWeave</div>
-              <div className="text-[11px] tracking-[0.2em] text-muted">叙事织网</div>
+              <div className="text-[15px] font-semibold tracking-wide text-ink">
+                CanonWeave
+              </div>
+              <div className="text-[11px] tracking-[0.2em] text-muted">
+                叙事织网
+              </div>
             </div>
           </div>
           <h1 className="display max-w-[480px] text-[52px] leading-[1.16] text-ink">
@@ -154,7 +189,8 @@ export function Onboarding({ model, onProject, onModel }: Props) {
             <span className="text-teal">保持完整。</span>
           </h1>
           <p className="mt-7 max-w-[430px] text-[14px] leading-8 text-ink-soft">
-            CanonWeave 记录故事世界中的事实、认知与时间，把人物、关系与伏笔编织成一张可追溯的叙事网。
+            CanonWeave
+            记录故事世界中的事实、认知与时间，把人物、关系与伏笔编织成一张可追溯的叙事网。
           </p>
           <div className="mt-12 space-y-5">
             {[
@@ -163,10 +199,18 @@ export function Onboarding({ model, onProject, onModel }: Props) {
               ["可控文笔", "项目级文笔档案，快速与精修双通道"],
             ].map(([title, body], index) => (
               <div key={title} className="flex gap-4">
-                <div className="mt-2 h-2 w-2 shrink-0 rotate-45 rounded-[1px_6px] bg-silk" aria-hidden data-index={index} />
+                <div
+                  className="mt-2 h-2 w-2 shrink-0 rotate-45 rounded-[1px_6px] bg-silk"
+                  aria-hidden
+                  data-index={index}
+                />
                 <div>
-                  <div className="text-[13px] font-medium text-ink">{title}</div>
-                  <div className="mt-0.5 text-[12px] leading-6 text-muted">{body}</div>
+                  <div className="text-[13px] font-medium text-ink">
+                    {title}
+                  </div>
+                  <div className="mt-0.5 text-[12px] leading-6 text-muted">
+                    {body}
+                  </div>
                 </div>
               </div>
             ))}
@@ -208,7 +252,14 @@ export function Onboarding({ model, onProject, onModel }: Props) {
                 模型连接
                 {model?.hasApiKey ? <StatusDot ok /> : null}
               </div>
-              <span className="text-[11px] text-muted">OpenAI 兼容接口</span>
+              <Button
+                size="sm"
+                tone="ghost"
+                icon={<Settings2 size={13} />}
+                onClick={() => setModelSettingsOpen(true)}
+              >
+                模型与 API
+              </Button>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <Field label="Base URL">
@@ -219,16 +270,22 @@ export function Onboarding({ model, onProject, onModel }: Props) {
                 />
               </Field>
               <Field label="模型">
-                <Input value={modelName} onChange={(e) => setModelName(e.target.value)} />
+                <Input
+                  value={modelName}
+                  onChange={(e) => setModelName(e.target.value)}
+                />
               </Field>
             </div>
             <div className="mt-3">
-              <Field label="API Key" hint="保存到系统钥匙串，不写入项目">
+              <Field label="文本 API Key" hint="保存到系统钥匙串，不写入项目">
                 <Input
+                  aria-label="项目创建页文本 API Key"
                   type="password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={model?.hasApiKey ? "已保存，留空则保持不变" : "sk-..."}
+                  placeholder={
+                    model?.hasApiKey ? "已保存，留空则保持不变" : "sk-..."
+                  }
                   autoComplete="off"
                 />
               </Field>
@@ -241,11 +298,20 @@ export function Onboarding({ model, onProject, onModel }: Props) {
                     {testMessage.text}
                   </span>
                 ) : (
-                  <span className="text-muted">可先创建项目，稍后在设置中测试</span>
+                  <span className="text-muted">
+                    可先创建项目，稍后在设置中测试
+                  </span>
                 )}
               </div>
-              <Button size="sm" tone="ghost" onClick={testModel} disabled={testing}>
-                {testing ? <LoaderCircle size={13} className="animate-spin" /> : null}
+              <Button
+                size="sm"
+                tone="ghost"
+                onClick={testModel}
+                disabled={testing}
+              >
+                {testing ? (
+                  <LoaderCircle size={13} className="animate-spin" />
+                ) : null}
                 测试连接
               </Button>
             </div>
@@ -260,7 +326,11 @@ export function Onboarding({ model, onProject, onModel }: Props) {
                     onChange={(e) => setRootPath(e.target.value)}
                     placeholder="/Users/you/Stories/雨夜"
                   />
-                  <Button tone="secondary" onClick={chooseDirectory} icon={<FolderOpen size={14} />}>
+                  <Button
+                    tone="secondary"
+                    onClick={chooseDirectory}
+                    icon={<FolderOpen size={14} />}
+                  >
                     选择
                   </Button>
                 </div>
@@ -297,11 +367,20 @@ export function Onboarding({ model, onProject, onModel }: Props) {
                       }`}
                     >
                       <div className="mb-2 flex items-center justify-between">
-                        <Icon size={15} className={active ? "text-teal" : "text-muted"} />
-                        {active ? <Check size={13} className="text-teal" /> : null}
+                        <Icon
+                          size={15}
+                          className={active ? "text-teal" : "text-muted"}
+                        />
+                        {active ? (
+                          <Check size={13} className="text-teal" />
+                        ) : null}
                       </div>
-                      <div className="text-[12px] font-medium text-ink">{item.title}</div>
-                      <div className="mt-1 text-[10.5px] leading-4 text-muted">{item.body}</div>
+                      <div className="text-[12px] font-medium text-ink">
+                        {item.title}
+                      </div>
+                      <div className="mt-1 text-[10.5px] leading-4 text-muted">
+                        {item.body}
+                      </div>
                     </button>
                   );
                 })}
@@ -322,7 +401,12 @@ export function Onboarding({ model, onProject, onModel }: Props) {
                       onChange={(e) => setRootPath(e.target.value)}
                       placeholder="选择空目录"
                     />
-                    <Button size="md" tone="secondary" onClick={chooseDirectory} icon={<FolderOpen size={14} />}>
+                    <Button
+                      size="md"
+                      tone="secondary"
+                      onClick={chooseDirectory}
+                      icon={<FolderOpen size={14} />}
+                    >
                       <span className="sr-only">选择目录</span>
                     </Button>
                   </div>
@@ -342,10 +426,19 @@ export function Onboarding({ model, onProject, onModel }: Props) {
           )}
 
           <p className="mt-5 text-center text-[11px] leading-5 text-muted">
-            API Key 仅用于你配置的模型服务。项目目录中的事实、版本和导出不包含密钥。
+            API Key
+            仅用于你配置的模型服务。项目目录中的事实、版本和导出不包含密钥。
           </p>
         </div>
       </main>
+      <Modal
+        open={modelSettingsOpen}
+        onOpenChange={setModelSettingsOpen}
+        title="模型与 API"
+        width="max-w-[1040px]"
+      >
+        <ModelSettingsPage model={model} embedded />
+      </Modal>
     </div>
   );
 }

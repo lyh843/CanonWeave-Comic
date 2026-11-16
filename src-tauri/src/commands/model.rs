@@ -1,7 +1,7 @@
 use tauri::State;
 
 use crate::{
-    domain::{ModelConfig, ModelConfigInput, ModelTestResult},
+    domain::{EmbeddingCredentials, ModelConfig, ModelConfigInput, ModelTestResult},
     error::IpcResult,
     model,
     state::AppState,
@@ -39,4 +39,33 @@ pub async fn model_test(state: State<'_, AppState>) -> IpcResult<ModelTestResult
     let config = state.model_store.load();
     let key = state.api_key().map_err(|e| e.to_string())?;
     Ok(model::test_connection(&config, key.as_deref()).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn embedding_credentials_get(state: State<'_, AppState>) -> IpcResult<EmbeddingCredentials> {
+    state
+        .model_store
+        .embedding_credentials()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn embedding_credentials_save(
+    state: State<'_, AppState>,
+    use_text_key: bool,
+    api_key: Option<String>,
+) -> IpcResult<EmbeddingCredentials> {
+    let config = state
+        .model_store
+        .save_embedding_credentials(use_text_key, api_key.as_deref())
+        .map_err(|e| e.to_string())?;
+    if let Some(key) = api_key
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty())
+    {
+        state.embedding_keys.set(key).map_err(|e| e.to_string())?;
+    }
+    Ok(config)
 }

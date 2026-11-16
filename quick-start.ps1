@@ -23,7 +23,7 @@ Write-Host ""
 Write-Host "CanonWeave · 检查运行环境" -ForegroundColor Cyan
 Require-Command "node" "Node.js 20.19+ 或 22.12+"
 Require-Command "npm" "npm"
-Require-Command "cargo" "Rust 1.77+"
+Require-Command "cargo" "Rust 1.90+"
 
 $NodeVersion = node -p "process.versions.node"
 $NodeParts = $NodeVersion.Split(".")

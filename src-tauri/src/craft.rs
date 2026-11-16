@@ -522,18 +522,6 @@ pub fn pipeline(conn: &Connection, project_id: &str) -> AppResult<WorkflowPipeli
     let outline_confirmed = scalar(
         "SELECT COUNT(*) FROM outline_node WHERE project_id=?1 AND level='chapter' AND status='confirmed'",
     )?;
-    let crafted = scalar(
-        "SELECT COUNT(*) FROM outline_node WHERE project_id=?1 AND level='chapter'
-           AND status='confirmed' AND TRIM(value_shift)!='' AND TRIM(hook)!=''",
-    )?;
-    let chapters = scalar("SELECT COUNT(*) FROM chapter WHERE project_id=?1")?;
-    let drafted = scalar(
-        "SELECT COUNT(*) FROM chapter WHERE project_id=?1 AND current_revision_id IS NOT NULL",
-    )?;
-    let open_issues = scalar("SELECT COUNT(*) FROM issue WHERE project_id=?1 AND status='open'")?;
-    let pending =
-        scalar("SELECT COUNT(*) FROM candidate WHERE project_id=?1 AND status='pending'")?;
-    let threads = scalar("SELECT COUNT(*) FROM story_thread WHERE project_id=?1")?;
     let ratio = |a: i64, b: i64| if b <= 0 { 0.0 } else { a as f64 / b as f64 };
 
     let premise_prompt = if premise_confirmed {
@@ -616,7 +604,7 @@ pub fn pipeline(conn: &Connection, project_id: &str) -> AppResult<WorkflowPipeli
         ),
         stage(
             "structure",
-            "卷章骨架",
+            "分话骨架",
             "把因果节点编排为卷与章；篇幅由作者或逻辑链决定。",
             outline_confirmed > 0,
             false,
@@ -629,51 +617,110 @@ pub fn pipeline(conn: &Connection, project_id: &str) -> AppResult<WorkflowPipeli
             "seed",
             "按已确认的叙事蓝本规划卷章骨架；篇幅先问我，我没想法就按逻辑链自适应。",
         ),
+    ];
+    let comics = crate::comic::list(conn, project_id)?;
+    let panels: Vec<_> = comics
+        .iter()
+        .flat_map(|d| &d.pages)
+        .flat_map(|p| &p.panels)
+        .collect();
+    let described = panels
+        .iter()
+        .filter(|p| !p.description.trim().is_empty())
+        .count();
+    let selected = panels
+        .iter()
+        .filter(|p| p.selected_render_id.is_some())
+        .count();
+    let visual_cast = comics
+        .iter()
+        .flat_map(|d| &d.cast)
+        .filter(|c| !c.appearance.trim().is_empty())
+        .count();
+    let mut errors = 0;
+    for doc in &comics {
+        errors += crate::comic::checks(conn, project_id, doc)?
+            .iter()
+            .filter(|c| c.severity == "error")
+            .count();
+    }
+    let mut exported = 0;
+    for doc in &comics {
+        let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM audit_log WHERE project_id=?1 AND action='comic_export' AND subject=?2 AND json_extract(detail,'$.revision')=?3)",rusqlite::params![project_id,doc.id,doc.revision],|r| r.get(0))?;
+        if exists {
+            exported += 1;
+        }
+    }
+    stages.extend([
         stage(
-            "craft",
-            "章节工艺卡",
-            "每章写清价值转变、两难抉择、章末钩子；叙事线程先开后关。",
-            outline_confirmed > 0 && crafted >= outline_confirmed,
+            "comic_cast",
+            "角色与美术",
+            "角色固定外貌、本话服装和画风。",
+            visual_cast > 0,
+            true,
+            if visual_cast > 0 { 1.0 } else { 0.0 },
+            format!("{visual_cast} 份角色视觉档案"),
+            "comic",
+            "用 comic_read 检查漫画脚本和角色视觉档案，指出影响画面一致性的缺失信息。",
+        ),
+        stage(
+            "comic_storyboard",
+            "分页分镜",
+            "安排每页的阅读顺序、景别、动作与翻页悬念。",
+            !panels.is_empty() && described == panels.len(),
             false,
-            ratio(crafted, outline_confirmed),
+            ratio(described as i64, panels.len() as i64),
             format!(
-                "{crafted}/{outline_confirmed} 章具备价值转变与钩子 · {threads} 条叙事线程"
+                "{} 话 · {described}/{} 格已有画面描述",
+                comics.len(),
+                panels.len()
             ),
-            "seed",
-            "检查章节工艺卡：哪些章节没有价值转变或钩子，线程是否交错收束，并提出修订候选。",
+            "comic",
+            "用 comic_read 读取当前漫画话，按页检查分镜，使用 propose_comic_page 提出改进候选。",
         ),
         stage(
-            "draft",
-            "正文起草",
-            "按章写作；草稿先进入候选，确认后才成为正文版本。",
-            chapters > 0 && drafted >= chapters,
+            "comic_art",
+            "绘制与选稿",
+            "逐格绘制、对比画面版本，由作者确认选用。",
+            !panels.is_empty() && selected == panels.len(),
             false,
-            ratio(drafted, chapters),
-            format!("{drafted}/{chapters} 章已有正文"),
-            "studio",
-            "读取下一章的工艺卡与相关设定，为它起草正文候选。",
+            ratio(selected as i64, panels.len() as i64),
+            format!("{selected}/{} 格已选稿", panels.len()),
+            "comic",
+            "检查当前漫画分镜是否可画，指出还缺哪些角色或场景描述；生图与选稿由我在漫画工坊操作。",
         ),
         stage(
-            "revision",
-            "审计与修订",
-            "一致性审计、伏笔兑现、文笔漂移；候选逐项确认。",
-            drafted > 0 && open_issues == 0 && pending == 0,
+            "comic_lettering",
+            "排字与成页检查",
+            "检查文字溢出、缺图和过期画面。",
+            !panels.is_empty() && errors == 0,
             false,
-            if drafted == 0 {
+            if panels.is_empty() {
                 0.0
             } else {
-                1.0 / (1.0 + (open_issues + pending) as f64 / 5.0)
+                1.0 / (1.0 + errors as f64)
             },
-            format!("{open_issues} 个未处理冲突 · {pending} 个待确认候选"),
-            "audit",
-            "运行一致性巡检，按影响范围排序解释需要先处理的问题。",
+            format!("{errors} 项成页错误"),
+            "comic",
+            "读取漫画话并逐话调用 comic_check，提出具体页格修订候选。",
         ),
-    ];
+        stage(
+            "comic_delivery",
+            "漫画导出",
+            "将已确认且通过成页检查的漫画导出为 PNG 或 PDF。",
+            !comics.is_empty() && exported == comics.len(),
+            false,
+            ratio(exported as i64, comics.len() as i64),
+            format!("{exported}/{} 话的当前版本已导出", comics.len()),
+            "comic",
+            "检查漫画交付前的缺图、过期画面和文字溢出，告诉我可导出的漫画话。",
+        ),
+    ]);
     let active_key = stages
         .iter()
         .find(|stage| stage.status == "todo")
         .map(|stage| stage.key.clone())
-        .unwrap_or_else(|| "revision".into());
+        .unwrap_or_else(|| "comic_delivery".into());
     for stage in &mut stages {
         if stage.key == active_key && stage.status != "done" {
             stage.status = "active".into();

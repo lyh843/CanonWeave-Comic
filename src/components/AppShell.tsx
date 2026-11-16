@@ -12,6 +12,8 @@ import {
   ShieldCheck,
   Sparkles,
   Waypoints,
+  PanelsTopLeft,
+  Plug,
 } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 import type { ProjectSnapshot } from "@/lib/ipc";
@@ -30,12 +32,15 @@ const navGroups: { label: string | null; items: NavItem[] }[] = [
     label: null,
     items: [
       { key: "overview", label: "概览", icon: Compass, mode: "studio" },
-      { key: "agent", label: "Agent", icon: Bot, mode: "studio" },
+      { key: "agent", label: "创作助手", icon: Bot, mode: "studio" },
     ],
   },
   {
-    label: "写作",
-    items: [{ key: "studio", label: "正文", icon: BookOpen, mode: "studio" }],
+    label: "漫画制作",
+    items: [
+      { key: "comic", label: "漫画工坊", icon: PanelsTopLeft, mode: "studio" },
+      { key: "studio", label: "故事脚本", icon: BookOpen, mode: "studio" },
+    ],
   },
   {
     label: "故事资料",
@@ -54,7 +59,8 @@ const navGroups: { label: string | null; items: NavItem[] }[] = [
   {
     label: "项目",
     items: [
-      { key: "seed", label: "灵感与卷章", icon: Sparkles, mode: "seed" },
+      { key: "seed", label: "故事与分话", icon: Sparkles, mode: "seed" },
+      { key: "models", label: "模型与 API", icon: Plug, mode: "seed" },
       { key: "canon", label: "设定与配置", icon: Boxes, mode: "seed" },
     ],
   },
@@ -85,6 +91,7 @@ export function AppShell({
   }, []);
 
   const switchBranch = async (id: string) => {
+    if (useAppStore.getState().comicDirty && !window.confirm("漫画分镜有未保存修改，放弃修改并切换分支？")) { setBranches([...branches]); return; }
     try {
       setBranches(await ipc.branchSwitch(id));
       await refreshProject();
@@ -94,6 +101,7 @@ export function AppShell({
   };
 
   const addBranch = async () => {
+    if (useAppStore.getState().comicDirty && !window.confirm("漫画分镜有未保存修改，放弃修改并建立分支？")) return;
     const name = window.prompt("新分支名称");
     if (!name?.trim()) return;
     try {
@@ -117,27 +125,27 @@ export function AppShell({
 
   return (
     <div className="flex h-full min-h-0">
-      <aside className="sidebar-surface relative flex w-[216px] shrink-0 flex-col overflow-hidden border-r border-line">
-        <div className="leaf-sprig" aria-hidden />
+      <aside className="sidebar-surface relative flex w-[216px] shrink-0 flex-col overflow-hidden border-r border-line max-[760px]:w-[56px]">
+        <div className="leaf-sprig max-[760px]:hidden" aria-hidden />
         {/* macOS 桌面端把红绿灯放在独立的拖拽条里，品牌与导航左对齐，不再被红绿灯挤到右侧。 */}
         {hasTrafficLights ? <div className="window-drag h-[30px] shrink-0" /> : null}
         <div
-          className={`window-drag flex shrink-0 items-center px-5 ${hasTrafficLights ? "h-[44px]" : "h-[54px]"}`}
+          className={`window-drag flex shrink-0 items-center px-5 max-[760px]:px-3 ${hasTrafficLights ? "h-[44px]" : "h-[54px]"}`}
         >
           <div className="flex items-center gap-2.5">
             <BrandMark size={30} />
-            <div>
+            <div className="max-[760px]:hidden">
               <div className="text-[13.5px] font-semibold leading-none tracking-wide text-ink">CanonWeave</div>
-              <div className="mt-1 text-[9.5px] tracking-[0.24em] text-muted">叙事织网</div>
+              <div className="mt-1 text-[10px] text-muted">漫画工作室</div>
             </div>
           </div>
         </div>
 
-        <nav className="relative mt-2 flex-1 overflow-y-auto px-3 pb-2">
+        <nav className="relative mt-2 flex-1 overflow-y-auto px-3 pb-2 max-[760px]:px-1">
           {navGroups.map((group, groupIndex) => (
             <div key={group.label ?? `group-${groupIndex}`} className={groupIndex ? "mt-4" : ""}>
               {group.label ? (
-                <div className="mb-1.5 px-3 text-[9px] font-semibold tracking-[0.16em] text-muted/75">
+                <div className="mb-1.5 px-3 text-[9px] font-semibold tracking-[0.16em] text-muted/75 max-[760px]:hidden">
                   {group.label}
                 </div>
               ) : null}
@@ -148,6 +156,8 @@ export function AppShell({
                   return (
                     <button
                       key={item.key}
+                      title={item.label}
+                      aria-label={item.label}
                       onClick={() => go(item.key)}
                       className={`focus-ring group flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-left transition ${
                         active
@@ -160,14 +170,14 @@ export function AppShell({
                         strokeWidth={active ? 2 : 1.7}
                         className={active ? "text-paper-raised" : "text-muted"}
                       />
-                      <span className="text-[12px] font-medium">{item.label}</span>
+                      <span className="text-[12px] font-medium max-[760px]:hidden">{item.label}</span>
                       {item.key === "audit" && project.counts.openIssues > 0 ? (
-                        <span className="ml-auto flex h-4 min-w-4 items-center justify-center rounded-full bg-coral px-1 text-[9px] font-semibold text-white">
+                        <span className="ml-auto flex h-4 min-w-4 items-center justify-center rounded-full bg-coral px-1 text-[9px] font-semibold text-white max-[760px]:hidden">
                           {project.counts.openIssues}
                         </span>
                       ) : null}
                       {item.key === "agent" && project.counts.pendingCandidates > 0 ? (
-                        <span className="ml-auto rounded-full bg-amber-soft px-1.5 text-[9px] font-medium text-amber">
+                        <span className="ml-auto rounded-full bg-amber-soft px-1.5 text-[9px] font-medium text-amber max-[760px]:hidden">
                           {project.counts.pendingCandidates}
                         </span>
                       ) : null}
@@ -179,7 +189,7 @@ export function AppShell({
           ))}
         </nav>
 
-        <div className="relative border-t border-line bg-sidebar/70 px-3 py-3">
+        <div className="relative border-t border-line bg-sidebar/70 px-3 py-3 max-[760px]:hidden">
           <button
             onClick={onClose}
             className="group w-full rounded-lg px-3 py-2 text-left transition hover:bg-ink/5"
