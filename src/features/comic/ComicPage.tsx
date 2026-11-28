@@ -43,11 +43,13 @@ import {
   type ComicEpisode,
   type ComicPage as Page,
   type ComicPanel,
+  type ComicProjectSources,
   type ComicRect,
   type ComicRender,
 } from "@/lib/ipc";
 import { useAppStore } from "@/stores/ui";
 import { ComicCanvas } from "./ComicCanvas";
+import { ChapterSourceSelect, EpisodeReferences } from "./ComicSourceControls";
 import { ImageModelSettings as ImageSettings } from "@/features/settings/ImageModelSettings";
 import "./comic.css";
 
@@ -116,9 +118,13 @@ export function ComicPage() {
   const [settings, setSettings] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("第一话");
+  const [newOutlineId, setNewOutlineId] = useState("");
+  const [sources, setSources] = useState<ComicProjectSources | null>(null);
+  const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [storyboardOpen, setStoryboardOpen] = useState(false);
   const [pageCount, setPageCount] = useState(2);
   const [instruction, setInstruction] = useState("");
+  const [finishEpisode, setFinishEpisode] = useState(true);
   const [exports, setExports] = useState<string[]>([]);
   const undo = useRef<ComicEpisode[]>([]);
   const redo = useRef<ComicEpisode[]>([]);
@@ -134,6 +140,7 @@ export function ComicPage() {
   const bubble = panel?.bubbles.find((b) => b.id === selectedId);
   const object = bubble ?? panel;
   const currentRenders = renders.filter((r) => r.panelId === panel?.id);
+  const linkedChapter = sources?.chapters.find((chapter) => chapter.id === doc?.outlineId);
 
   const install = useCallback(
     (value: ComicEpisode) => {
@@ -189,6 +196,17 @@ export function ComicPage() {
       alive = false;
     };
   }, [refresh, install, project?.project.activeBranchId]);
+
+  useEffect(() => {
+    let alive = true;
+    setSources(null);
+    setSourcesError(null);
+    void ipc.comicProjectSources().then(
+      (value) => { if (alive) setSources(value); },
+      (e: unknown) => { if (alive) setSourcesError(message(e)); },
+    );
+    return () => { alive = false; };
+  }, [project?.project.id, project?.project.activeBranchId]);
 
   useEffect(() => {
     setDirty(dirty);
@@ -258,6 +276,27 @@ export function ComicPage() {
         .find((b) => b.id === bubble?.id);
       if (b) Object.assign(b, patch);
     });
+  const importProjectCharacter = (id: string) => {
+    const source = sources?.characters.find((person) => person.id === id);
+    if (!source || doc?.cast.some((profile) => profile.sourceCharacterId === id)) return;
+    const previous = [...episodes].filter((ep) => ep.id !== doc?.id)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .flatMap((ep) => ep.cast)
+      .find((profile) => profile.sourceCharacterId === id && profile.appearance.trim());
+    edit((next) => {
+      const matches = next.cast.filter((profile) => !profile.sourceCharacterId && profile.name === source.canonicalName);
+      if (matches.length === 1) {
+        matches[0].sourceCharacterId = id;
+      } else {
+        next.cast.push({ id: uid(), name: source.canonicalName, appearance: previous?.appearance ?? "", outfit: "", sourceCharacterId: id });
+      }
+    });
+  };
+  const startNew = () => {
+    setNewOutlineId("");
+    setNewTitle("第一话");
+    setNewOpen(true);
+  };
   const rectChange = (id: string, rect: ComicRect) =>
     edit((next) => {
       const p = next.pages.flatMap((p) => p.panels).find((p) => p.id === id);
@@ -513,7 +552,7 @@ export function ComicPage() {
           <Button
             tone="primary"
             icon={<Plus size={15} />}
-            onClick={() => setNewOpen(true)}
+            onClick={startNew}
           >
             新建漫画话
           </Button>
@@ -537,7 +576,7 @@ export function ComicPage() {
               <IconButton
                 label="新建漫画话"
                 disabled={!!busy}
-                onClick={() => setNewOpen(true)}
+                 onClick={startNew}
               >
                 <Plus size={16} />
               </IconButton>
@@ -1176,6 +1215,19 @@ export function ComicPage() {
                       }
                     />
                   </Field>
+                  {sources && <ChapterSourceSelect
+                    chapters={sources.chapters}
+                    value={doc.outlineId ?? ""}
+                    onChange={(chapter) => edit((next) => {
+                      next.outlineId = chapter?.id;
+                      if (chapter && !next.script.trim()) next.script = chapter.script;
+                    })}
+                  />}
+                  {linkedChapter && <details className="comic-source-box">
+                    <summary>查看章纲 · {linkedChapter.label}</summary>
+                    <p className="comic-source-script">{linkedChapter.script || "章纲暂无情节内容。"}</p>
+                    <p className="comic-muted">生成分镜时会读取当前章纲；下方本话脚本可单独编辑。</p>
+                  </details>}
                   <Field label="本话脚本">
                     <Textarea
                       aria-label="本话脚本"
@@ -1188,6 +1240,12 @@ export function ComicPage() {
                       }
                     />
                   </Field>
+                  <EpisodeReferences
+                    options={sources?.references ?? []}
+                    selected={doc.references ?? []}
+                    onChange={(references) => edit((next) => { next.references = references; })}
+                  />
+                  {sourcesError && <p className="comic-muted" role="status">无法载入项目资料：{sourcesError}</p>}
                   <Field label="画风">
                     <Textarea
                       aria-label="漫画画风"
@@ -1369,10 +1427,29 @@ export function ComicPage() {
                       <Plus size={16} />
                     </IconButton>
                   </div>
+                  <Field label="从项目人物添加">
+                    <select
+                      aria-label="从项目人物添加"
+                      className="comic-select"
+                      value=""
+                      disabled={!sources?.characters.some((person) => !doc.cast.some((profile) => profile.sourceCharacterId === person.id))}
+                      onChange={(e) => importProjectCharacter(e.target.value)}
+                    >
+                      <option value="">{sources?.characters.length ? "选择人物" : "暂无已确认的项目人物"}</option>
+                      {sources?.characters.filter((person) => !doc.cast.some((profile) => profile.sourceCharacterId === person.id))
+                        .map((person) => <option key={person.id} value={person.id}>{person.canonicalName}</option>)}
+                    </select>
+                    <span className="comic-muted">关联唯一同名档案，或添加新档案。新档案可沿用其他话的固定外貌，本话服装单独填写。</span>
+                  </Field>
                   {doc.cast.map((character) => (
                     <CastEditor
                       key={character.id}
                       character={character}
+                      sourceName={character.sourceCharacterId ? sources?.characters.find((person) => person.id === character.sourceCharacterId)?.canonicalName : undefined}
+                      onUnlink={() => edit((next) => {
+                        const profile = next.cast.find((item) => item.id === character.id);
+                        if (profile) delete profile.sourceCharacterId;
+                      })}
                       onChange={(patch) =>
                         edit((next) => {
                           Object.assign(
@@ -1465,6 +1542,13 @@ export function ComicPage() {
                   return;
                 const next = blank();
                 next.title = newTitle;
+                if (newOutlineId) {
+                  const chapter = sources?.chapters.find((item) => item.id === newOutlineId);
+                  if (!chapter) throw new Error("所选章纲已不可用");
+                  next.outlineId = chapter.id;
+                  next.script = chapter.script;
+                  next.pages = [];
+                }
                 const value = await ipc.comicSave(next);
                 await refresh(value.id);
                 install(value);
@@ -1478,6 +1562,10 @@ export function ComicPage() {
           </Button>
         }
       >
+        {sources && <ChapterSourceSelect chapters={sources.chapters} value={newOutlineId} onChange={(chapter) => {
+          setNewOutlineId(chapter?.id ?? "");
+          if (chapter) setNewTitle(chapter.title);
+        }} />}
         <Field label="话标题">
           <Input
             aria-label="新话标题"
@@ -1500,7 +1588,7 @@ export function ComicPage() {
                 const value = await ensureSaved();
                 if (!value) return;
                 setStoryboardOpen(false);
-                await ipc.comicStoryboard(value.id, pageCount, instruction);
+                await ipc.comicStoryboard(value.id, pageCount, instruction, value.outlineId ? finishEpisode : null);
                 await refresh(value.id);
                 setTab("episode");
                 await useAppStore.getState().refreshProject();
@@ -1531,6 +1619,10 @@ export function ComicPage() {
               onChange={(e) => setInstruction(e.target.value)}
             />
           </Field>
+          {doc?.outlineId && <label className="comic-source-toggle">
+            <input type="checkbox" checked={finishEpisode} onChange={(event) => setFinishEpisode(event.target.checked)} />
+            本批写到话末（使用章末钩子）
+          </label>}
         </div>
       </Modal>
       <Modal open={settings} onOpenChange={setSettings} title="生图模型">
@@ -1593,10 +1685,14 @@ function NumberField({
 }
 function CastEditor({
   character,
+  sourceName,
+  onUnlink,
   onChange,
   onDelete,
 }: {
   character: ComicCast;
+  sourceName?: string;
+  onUnlink: () => void;
   onChange: (patch: Partial<ComicCast>) => void;
   onDelete: () => void;
 }) {
@@ -1612,6 +1708,10 @@ function CastEditor({
           <Trash2 size={14} />
         </IconButton>
       </div>
+      {character.sourceCharacterId && <div className="comic-source-row">
+        <span>{sourceName ? `关联项目人物：${sourceName}` : "原关联人物不可用"}</span>
+        <button type="button" onClick={onUnlink}>解除关联</button>
+      </div>}
       <Field label="固定外貌">
         <Textarea
           aria-label={`${character.name}的外貌`}

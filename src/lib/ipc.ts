@@ -147,11 +147,14 @@ export type {
 } from "./bindings";
 export type { CreateProjectInput, ModelConfigInput, ModelTestResult } from "./bindings";
 export type { ComicCast, ComicRender, ComicCheck, ComicImageConfig, EmbeddingCredentials } from "./bindings";
+export type { ComicChapterSource, ComicProjectSources, ComicReference, ComicReferenceOption } from "./bindings";
 // Rust normalizes serde defaults and validates finite geometry before storing or returning a comic.
 // The generated wire types also cover deserialization, where these fields may be omitted.
+type OptionalComicLinks = "outlineId" | "references" | "sourceCharacterId";
 type CompleteComic<T> = T extends (infer Item)[] ? CompleteComic<Item>[]
-  : T extends object ? { [Key in keyof T]-?: Key extends "selectedRenderId"
+  : T extends object ? { [Key in Exclude<keyof T, OptionalComicLinks>]-?: Key extends "selectedRenderId"
     ? Exclude<T[Key], undefined> : CompleteComic<NonNullable<T[Key]>> }
+    & Pick<T, Extract<keyof T, OptionalComicLinks>>
   : NonNullable<T>;
 export type ComicEpisode = CompleteComic<import("./bindings").ComicEpisode>;
 export type ComicPage = CompleteComic<import("./bindings").ComicPage>;
@@ -192,6 +195,7 @@ const browserModel: ModelConfig = {
 
 export const ipc = {
   comicEpisodes: () => guarded(async () => unwrap(await commands.comicEpisodes()) as ComicEpisode[]),
+  comicProjectSources: () => guarded(async () => unwrap(await commands.comicProjectSources())),
   comicSave: (input: ComicEpisode) => guarded(async () => unwrap(await commands.comicEpisodeSave(input)) as ComicEpisode),
   comicImageConfig: () => guarded(async () => commands.comicImageConfig()),
   comicImageConfigSave: (input: ComicImageConfigInput) => guarded(async () => unwrap(await commands.comicImageConfigSave(input))),
@@ -207,7 +211,7 @@ export const ipc = {
   comicPreview: (input: ComicEpisode, pageId: string) => guarded(async () => unwrap(await commands.comicPreview(input, pageId))),
   comicChecks: (episodeId: string) => guarded(async () => unwrap(await commands.comicChecks(episodeId))),
   comicExport: (episodeId: string, format: "png" | "pdf") => guarded(async () => unwrap(await commands.comicExport(episodeId, format))),
-  comicStoryboard: (episodeId: string, pageCount: number, instruction: string) => guarded(async () => unwrap(await commands.comicStoryboardGenerate(episodeId, pageCount, instruction))),
+  comicStoryboard: (episodeId: string, pageCount: number, instruction: string, finishEpisode: boolean | null) => guarded(async () => unwrap(await commands.comicStoryboardGenerate(episodeId, pageCount, instruction, finishEpisode))),
   comicImport: (episodeId: string, panelId: string, path: string) => guarded(async () => unwrap(await commands.comicArtImport(episodeId, panelId, path))),
   async projectState(): Promise<ProjectSnapshot | null> {
     if (!isTauri()) return null;

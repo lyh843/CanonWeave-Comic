@@ -609,3 +609,47 @@
     margin: 0 auto;
   }
 }
+.comic-source-box {
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.comic-source-box > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.comic-source-box[open] > summary {
+  margin-bottom: 8px;
+}
+
+.comic-source-script {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 8px 0;
+}
+
+.comic-source-row,
+.comic-source-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.comic-source-row {
+  justify-content: space-between;
+  padding: 5px 0;
+}
+
+.comic-source-row span {
+  overflow-wrap: anywhere;
+}
+
+.comic-source-row button {
+  flex-shrink: 0;
+  color: var(--teal);
+}

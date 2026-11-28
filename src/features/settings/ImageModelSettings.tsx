@@ -8,10 +8,11 @@ export function ImageModelSettings({ onSaved }: { onSaved?: () => void }) {
   const [config, setConfig] = useState<ComicImageConfig>({
     baseUrl: "",
     model: "qwen-image-3.0-pro",
-    size: "1024x1024",
+    supportedSizes: [],
     hasApiKey: false,
   });
   const [key, setKey] = useState("");
+  const [sizes, setSizes] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<{
@@ -23,7 +24,10 @@ export function ImageModelSettings({ onSaved }: { onSaved?: () => void }) {
     void ipc
       .comicImageConfig()
       .then((value) => {
-        if (active) setConfig(value);
+        if (active) {
+          setConfig(value);
+          setSizes(value.supportedSizes?.join(", ") ?? "");
+        }
       })
       .catch((error: unknown) => {
         if (active) setFeedback({ ok: false, text: String(error) });
@@ -40,10 +44,14 @@ export function ImageModelSettings({ onSaved }: { onSaved?: () => void }) {
     const saved = await ipc.comicImageConfigSave({
       baseUrl: config.baseUrl,
       model: config.model,
-      size: config.size,
+      supportedSizes: sizes
+        .split(/[,，、]/)
+        .map((size) => size.trim())
+        .filter(Boolean),
       apiKey: key.trim() || null,
     });
     setConfig(saved);
+    setSizes(saved.supportedSizes?.join(", ") ?? "");
     setKey("");
     return saved;
   };
@@ -116,26 +124,21 @@ export function ImageModelSettings({ onSaved }: { onSaved?: () => void }) {
               }
             />
           </Field>
-          <Field label="图片尺寸">
-            <select
-              aria-label="生图尺寸"
-              value={config.size}
-              onChange={(event) =>
-                setConfig({ ...config, size: event.target.value })
-              }
-              className="focus-ring h-10 w-full rounded-lg border border-line-strong bg-paper-raised px-3 text-[12px] text-ink"
-            >
-              {[
-                "1024x1024",
-                "1024x1536",
-                "1536x1024",
-                "1024x1792",
-                "1792x1024",
-              ].map((size) => (
-                <option key={size}>{size}</option>
-              ))}
-            </select>
-          </Field>
+          <p className="text-[12px] text-muted">生图尺寸按每个分格的宽高比自动匹配。</p>
+          <details className="text-[12px] text-muted">
+            <summary className="cursor-pointer">尺寸兼容设置</summary>
+            <div className="mt-2 space-y-1">
+              <Field label="服务支持的尺寸（可选）">
+                <Input
+                  aria-label="服务支持的尺寸"
+                  placeholder="1536x1024, 1024x1536, 1024x1024"
+                  value={sizes}
+                  onChange={(event) => setSizes(event.target.value)}
+                />
+              </Field>
+              <p>服务只接受固定尺寸时，用逗号分隔填写；每格会选最接近的比例。</p>
+            </div>
+          </details>
           <ApiKeyField
             label="生图 API Key"
             saved={config.hasApiKey}

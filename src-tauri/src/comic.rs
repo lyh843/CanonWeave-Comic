@@ -72,15 +72,17 @@ impl ImageStore {
         if input.model.trim().is_empty() {
             return Err(fail("请填写生图模型名"));
         }
-        let dimensions: Vec<_> = input.size.split('x').collect();
-        if dimensions.len() != 2
-            || dimensions.iter().any(|part| {
-                part.parse::<u32>()
-                    .map(|n| !(64..=4096).contains(&n))
-                    .unwrap_or(true)
-            })
-        {
-            return Err(fail("图片尺寸应为 64–4096 范围内的宽x高，例如 1024x1024"));
+        if input.supported_sizes.len() > 20 {
+            return Err(fail("最多可配置 20 种生图服务支持的尺寸"));
+        }
+        let mut sizes = Vec::new();
+        for size in &input.supported_sizes {
+            let (w, h) = image_dimensions(size)
+                .ok_or_else(|| fail("图片尺寸应为 64–4096 范围内的宽x高，例如 1536x1024"))?;
+            let canonical = format!("{w}x{h}");
+            if !sizes.contains(&canonical) {
+                sizes.push(canonical);
+            }
         }
         let mut config = self.load();
         if let Some(key) = input
@@ -95,15 +97,76 @@ impl ImageStore {
             *self.key.lock().map_err(|_| fail("生图密钥缓存锁已损坏"))? = Some(key.to_string());
             config.has_api_key = true;
         }
-        config.base_url = input.base_url.trim().trim_end_matches('/').into();
-        config.model = input.model.trim().into();
-        config.size = input.size.clone();
+        let base_url = input.base_url.trim().trim_end_matches('/');
+        let model = input.model.trim();
+        if config.base_url != base_url || config.model != model {
+            config.size.clear();
+        }
+        config.base_url = base_url.into();
+        config.model = model.into();
+        config.supported_sizes = sizes;
         std::fs::create_dir_all(self.path.parent().ok_or_else(|| fail("配置目录无效"))?)?;
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&config)?)?;
         std::fs::rename(tmp, &self.path)?;
         Ok(config)
     }
+}
+
+fn image_dimensions(size: &str) -> Option<(u32, u32)> {
+    let (w, h) = size.trim().split_once(['x', 'X', '×', '*'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    ((64..=4096).contains(&w) && (64..=4096).contains(&h)).then_some((w, h))
+}
+
+fn closest_image_size<'a>(sizes: impl Iterator<Item = &'a str>, ratio: f64) -> Option<&'a str> {
+    sizes
+        .filter_map(|size| {
+            let (w, h) = image_dimensions(size)?;
+            let aspect_error = ((w as f64 / h as f64) / ratio).ln().abs();
+            let area_error = (f64::from(w * h) / (1024.0 * 1024.0)).ln().abs();
+            Some((size, aspect_error, area_error))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+        .map(|(size, _, _)| size)
+}
+
+fn image_request_sizes(config: &ComicImageConfig, ratio: f64) -> Vec<String> {
+    if let Some(size) = closest_image_size(config.supported_sizes.iter().map(String::as_str), ratio)
+    {
+        return vec![size.into()];
+    }
+
+    // Aim for about 1 MP at the panel's aspect ratio, within common model bounds.
+    // Whole multiples of 64 avoid requesting arbitrary one-pixel increments.
+    let stretch = ratio.max(1.0 / ratio).min(8.0);
+    let round = |pixels: f64| ((pixels / 64.0).round() as u32) * 64;
+    let long = round((1024.0 * stretch.sqrt()).min(2048.0));
+    let short = round(f64::from(long) / stretch);
+    let (w, h) = if ratio >= 1.0 {
+        (long, short)
+    } else {
+        (short, long)
+    };
+    let mut sizes = vec![format!("{w}x{h}")];
+    let mut fallbacks = [
+        ["1024x1024", "1536x1024", "1024x1536"],
+        ["1024x1024", "1792x1024", "1024x1792"],
+    ]
+    .into_iter()
+    .filter_map(|presets| closest_image_size(presets.into_iter(), ratio))
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let (w, h) = image_dimensions(&config.size).unwrap_or((1024, 1024));
+    fallbacks.push(format!("{w}x{h}"));
+    while let Some(size) = closest_image_size(fallbacks.iter().map(String::as_str), ratio) {
+        if !sizes.iter().any(|candidate| candidate == size) {
+            sizes.push(size.into());
+        }
+        let selected = size.to_owned();
+        fallbacks.retain(|candidate| *candidate != selected);
+    }
+    sizes
 }
 
 pub fn image_url(base: &str) -> AppResult<String> {
@@ -243,12 +306,27 @@ pub fn validate(doc: &ComicEpisode) -> AppResult<()> {
     }
     let mut ids = HashSet::new();
     let mut cast = HashSet::new();
+    let mut character_sources = HashSet::new();
+    let mut references = HashSet::new();
+    if doc.references.len() > 12
+        || doc
+            .references
+            .iter()
+            .any(|reference| reference.id.trim().is_empty() || !references.insert(reference))
+    {
+        return Err(fail("本话最多引用 12 条不重复的项目资料"));
+    }
     for character in &doc.cast {
         if character.id.is_empty()
             || character.name.trim().is_empty()
             || !cast.insert(character.id.as_str())
         {
             return Err(fail("角色需要唯一 ID 和姓名"));
+        }
+        if let Some(source) = &character.source_character_id {
+            if source.trim().is_empty() || !character_sources.insert(source) {
+                return Err(fail("每名项目人物在本话只能关联一份视觉档案"));
+            }
         }
     }
     for page in &doc.pages {
@@ -344,6 +422,8 @@ pub fn panel_hash(doc: &ComicEpisode, panel: &ComicPanel) -> String {
         .cast
         .iter()
         .filter(|c| panel.cast_ids.contains(&c.id))
+        // Linking a visual profile to a project character does not change the image prompt.
+        .map(|c| json!({"id":c.id,"name":c.name,"appearance":c.appearance,"outfit":c.outfit}))
         .collect();
     crate::hash_text(
         &json!({"style":doc.style,"shot":panel.shot,"description":panel.description,"cast":cast})
@@ -359,7 +439,17 @@ pub fn panel_prompt(doc: &ComicEpisode, panel: &ComicPanel) -> String {
         .map(|c| format!("{}: {}; outfit: {}", c.name, c.appearance, c.outfit))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("Comic artwork. Style: {}. Shot: {}. Visual action: {}. Character designs:\n{}\nDraw one coherent panel, not a page or collage. No letters, dialogue, speech bubbles, captions, borders or watermarks. Composition aspect ratio: {:.2}:1. Leave negative space for later lettering. Follow character descriptions consistently.",doc.style,panel.shot,panel.description,cast,panel.rect.width * PAGE_WIDTH / (panel.rect.height * PAGE_HEIGHT))
+    let ratio = panel_aspect_ratio(panel);
+    format!("Comic artwork. Style: {}. Shot: {}. Visual action: {}. Character designs:\n{}\nDraw one coherent panel, not a page or collage. No letters, dialogue, speech bubbles, captions, borders or watermarks. Final panel aspect ratio (width:height): {ratio:.2}:1. Keep faces and story-critical details inside the central area that fits this aspect ratio, with breathing room before the edges. Leave negative space for later lettering. Follow character descriptions consistently.",doc.style,panel.shot,panel.description,cast)
+}
+
+fn panel_aspect_ratio(panel: &ComicPanel) -> f64 {
+    (panel.rect.width * PAGE_WIDTH) / (panel.rect.height * PAGE_HEIGHT)
+}
+
+pub struct PanelDrawing {
+    prompt: String,
+    ratio: f64,
 }
 
 pub fn renders(conn: &Connection, pid: &str, eid: &str) -> AppResult<Vec<ComicRender>> {
@@ -405,7 +495,7 @@ pub fn start_render(
     eid: &str,
     panel_id: &str,
     model: &str,
-) -> AppResult<(String, String)> {
+) -> AppResult<(String, PanelDrawing)> {
     let doc = get(conn, pid, eid)?;
     let panel = panel(&doc, panel_id)?;
     if panel.description.trim().is_empty() {
@@ -418,7 +508,13 @@ pub fn start_render(
     let rid = id();
     let prompt = panel_prompt(&doc, panel);
     conn.execute("INSERT INTO comic_render(id,project_id,episode_id,panel_id,status,input_hash,prompt,model,created_at) VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)", params![rid,pid,eid,panel_id,panel_hash(&doc,panel),prompt,model,crate::now()])?;
-    Ok((rid, prompt))
+    Ok((
+        rid,
+        PanelDrawing {
+            prompt,
+            ratio: panel_aspect_ratio(panel),
+        },
+    ))
 }
 
 pub fn begin_render(conn: &Connection, rid: &str) -> AppResult<bool> {
@@ -577,7 +673,7 @@ async fn limited_body(response: reqwest::Response, limit: usize) -> AppResult<Ve
 pub async fn generate_image(
     config: &ComicImageConfig,
     key: &str,
-    prompt: &str,
+    drawing: &PanelDrawing,
     cancel: Arc<AtomicBool>,
 ) -> AppResult<Vec<u8>> {
     let client = reqwest::Client::builder()
@@ -587,27 +683,46 @@ pub async fn generate_image(
         .map_err(|_| fail("初始化生图客户端失败"))?;
     let url = image_url(&config.base_url)?;
     let request = async {
-        for attempt in 0..3 {
+        let sizes = image_request_sizes(config, drawing.ratio);
+        let mut sizes = sizes.iter();
+        let mut size = sizes.next().expect("at least one request size");
+        let mut retries = 0u64;
+        loop {
             let result = client
                 .post(&url)
                 .bearer_auth(key)
-                .json(&json!({"model":config.model,"prompt":prompt,"n":1,"size":config.size}))
+                .json(&json!({"model":config.model,"prompt":drawing.prompt,"n":1,"size":size}))
                 .send()
                 .await;
             let response = match result {
                 Ok(response) => response,
-                Err(_) if attempt < 2 => {
-                    tokio::time::sleep(Duration::from_secs(2 * (attempt + 1))).await;
+                Err(_) if retries < 2 => {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_secs(2 * retries)).await;
                     continue;
                 }
                 Err(_) => return Err(fail("生图请求失败，请检查网络和生图地址后重试")),
             };
             let status = response.status();
-            if (status.as_u16() == 429 || status.is_server_error()) && attempt < 2 {
-                tokio::time::sleep(Duration::from_secs(2 * (attempt + 1))).await;
+            if (status.as_u16() == 429 || status.is_server_error()) && retries < 2 {
+                retries += 1;
+                tokio::time::sleep(Duration::from_secs(2 * retries)).await;
                 continue;
             }
             if !status.is_success() {
+                if matches!(status.as_u16(), 400 | 422)
+                    && limited_body(response, 16 * 1024)
+                        .await
+                        .is_ok_and(|body| image_size_rejected(&body))
+                {
+                    if let Some(fallback) = sizes.next() {
+                        size = fallback;
+                        continue;
+                    }
+                    return Err(fail(format!(
+                        "生图服务不支持请求的尺寸 {size}，请在生图设置中填写服务支持的尺寸"
+                    )));
+                }
                 return Err(fail(format!(
                     "生图接口返回 HTTP {}，请检查模型名、额度和密钥",
                     status.as_u16()
@@ -646,12 +761,36 @@ pub async fn generate_image(
             }
             return Err(fail("生图接口响应中缺少 data[0].url 或 b64_json"));
         }
-        Err(fail("生图重试次数已用尽"))
     };
     tokio::select! {
         result = request => result,
         _ = async { while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(100)).await; } } => Err(fail("已取消")),
     }
+}
+
+fn image_size_rejected(body: &[u8]) -> bool {
+    let value = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    let error = value.get("error").unwrap_or(&value);
+    if matches!(error["param"].as_str(), Some("size" | "width" | "height"))
+        || matches!(
+            error["code"].as_str(),
+            Some("invalid_size" | "unsupported_size")
+        )
+    {
+        return true;
+    }
+    let raw = String::from_utf8_lossy(body);
+    let message = error["message"].as_str().unwrap_or(&raw).to_lowercase();
+    let words: Vec<_> = message.split(|c: char| !c.is_ascii_alphabetic()).collect();
+    (words
+        .iter()
+        .any(|word| matches!(*word, "size" | "dimensions" | "resolution"))
+        || message.contains("aspect ratio"))
+        && (words
+            .iter()
+            .any(|word| matches!(*word, "invalid" | "unsupported" | "allowed"))
+            || message.contains("must be")
+            || message.contains("not supported"))
 }
 
 fn xml(value: &str) -> String {
@@ -804,15 +943,49 @@ pub fn page_svg(
     doc: &ComicEpisode,
     page_id: &str,
 ) -> AppResult<String> {
+    Ok(build_page_svg(conn, root, pid, doc, page_id)?.svg)
+}
+
+// Use the same font stack in the WebView and resvg. On systems without Arial or
+// Times New Roman, resvg may drop text using only a generic family before it
+// gets a chance to look for a font containing the missing glyphs.
+const LETTERING_FAMILIES: &str = "Noto Sans CJK SC, Noto Sans SC, Source Han Sans SC, Microsoft YaHei, PingFang SC, Hiragino Sans GB, WenQuanYi Zen Hei, SimHei, Arial Unicode MS, sans-serif";
+
+struct ComicPageSvg {
+    svg: String,
+    lettering_runs: usize,
+}
+
+fn push_lettering(page: &mut ComicPageSvg, x: f64, y: f64, size: f64, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let run = page.lettering_runs;
+    page.lettering_runs += 1;
+    page.svg.push_str(&format!(
+        r#"<text id="lettering-{run}" x="{x}" y="{y}" text-anchor="middle" dominant-baseline="central" font-family="{LETTERING_FAMILIES}" font-size="{size}" fill="black">{}</text>"#,
+        xml(text),
+    ));
+}
+
+fn build_page_svg(
+    conn: &Connection,
+    root: &Path,
+    pid: &str,
+    doc: &ComicEpisode,
+    page_id: &str,
+) -> AppResult<ComicPageSvg> {
     validate(doc)?;
     let page = doc
         .pages
         .iter()
         .find(|p| p.id == page_id)
         .ok_or_else(|| fail("找不到页面"))?;
-    let mut svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="1700" viewBox="0 0 1200 1700"><rect width="1200" height="1700" fill="white"/>"#
-    );
+    let mut output = ComicPageSvg {
+        svg: r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="1700" viewBox="0 0 1200 1700"><rect width="1200" height="1700" fill="white"/>"#.into(),
+        lettering_runs: 0,
+    };
+    let svg = &mut output.svg;
     for (index, panel) in page.panels.iter().enumerate() {
         let r = &panel.rect;
         let (x, y, w, h) = (
@@ -848,12 +1021,12 @@ pub fn page_svg(
             let cx = x + w / 2.0;
             let cy = y + h / 2.0;
             if bubble.kind == "speech" {
-                svg.push_str(&format!(r#"<path d="M {} {} L {} {} L {} {} Z" fill="white" stroke="black" stroke-width="2"/>"#,cx-12.0,cy,bubble.tail_x*PAGE_WIDTH,bubble.tail_y*PAGE_HEIGHT,cx+12.0,cy));
+                output.svg.push_str(&format!(r#"<path d="M {} {} L {} {} L {} {} Z" fill="white" stroke="black" stroke-width="2"/>"#,cx-12.0,cy,bubble.tail_x*PAGE_WIDTH,bubble.tail_y*PAGE_HEIGHT,cx+12.0,cy));
             }
             if bubble.kind == "narration" {
-                svg.push_str(&format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="white" stroke="black" stroke-width="2"/>"#));
+                output.svg.push_str(&format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="white" stroke="black" stroke-width="2"/>"#));
             } else if bubble.kind != "sfx" {
-                svg.push_str(&format!(r#"<ellipse cx="{cx}" cy="{cy}" rx="{}" ry="{}" fill="white" stroke="black" stroke-width="2" {}/ >"#,w/2.0,h/2.0,if bubble.kind=="thought" {r#"stroke-dasharray="5 4""#} else {""}).replace("/ >","/>"));
+                output.svg.push_str(&format!(r#"<ellipse cx="{cx}" cy="{cy}" rx="{}" ry="{}" fill="white" stroke="black" stroke-width="2" {}/ >"#,w/2.0,h/2.0,if bubble.kind=="thought" {r#"stroke-dasharray="5 4""#} else {""}).replace("/ >","/>"));
             }
             let lines = bubble_lines(bubble);
             let size = bubble.font_size;
@@ -863,25 +1036,89 @@ pub fn page_svg(
                     let start_y =
                         cy - (line.chars().count().saturating_sub(1)) as f64 * size * 1.2 / 2.0;
                     for (row, ch) in line.chars().enumerate() {
-                        svg.push_str(&format!(r#"<text x="{}" y="{}" text-anchor="middle" dominant-baseline="central" font-family="sans-serif" font-size="{size}" fill="black">{}</text>"#,start-col as f64*size*1.25,start_y+row as f64*size*1.2,xml(&ch.to_string())));
+                        push_lettering(
+                            &mut output,
+                            start - col as f64 * size * 1.25,
+                            start_y + row as f64 * size * 1.2,
+                            size,
+                            ch.encode_utf8(&mut [0; 4]),
+                        );
                     }
                 }
             } else {
                 let start = cy - (lines.len().saturating_sub(1)) as f64 * size * 1.25 / 2.0;
                 for (row, line) in lines.iter().enumerate() {
-                    svg.push_str(&format!(r#"<text x="{cx}" y="{}" text-anchor="middle" dominant-baseline="central" font-family="sans-serif" font-size="{size}" fill="black">{}</text>"#,start+row as f64*size*1.25,xml(line)));
+                    push_lettering(
+                        &mut output,
+                        cx,
+                        start + row as f64 * size * 1.25,
+                        size,
+                        line,
+                    );
                 }
             }
         }
     }
-    svg.push_str("</svg>");
-    Ok(svg)
+    output.svg.push_str("</svg>");
+    Ok(output)
 }
 
-fn raster(svg: &str) -> AppResult<resvg::tiny_skia::Pixmap> {
+fn raster_options() -> resvg::usvg::Options<'static> {
+    use resvg::usvg::fontdb::{Family, Query};
+
     let mut options = resvg::usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
-    let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(|_| fail("解析漫画排版失败"))?;
+    let fonts = options.fontdb_mut();
+    fonts.load_system_fonts();
+    // Give unlisted system fonts a chance to act as the base for glyph fallback
+    // when fontdb's default sans-serif family is not actually installed.
+    let exists = |family| {
+        fonts
+            .query(&Query {
+                families: &[family],
+                ..Query::default()
+            })
+            .is_some()
+    };
+    if !exists(Family::SansSerif) {
+        let family = ["DejaVu Sans", "Liberation Sans", "Noto Sans"]
+            .into_iter()
+            .find(|name| exists(Family::Name(name)))
+            .map(str::to_owned)
+            .or_else(|| {
+                fonts
+                    .faces()
+                    .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
+            });
+        if let Some(family) = family {
+            fonts.set_sans_serif_family(family);
+        }
+    }
+    options
+}
+
+fn raster(
+    page: &ComicPageSvg,
+    options: &resvg::usvg::Options<'_>,
+) -> AppResult<resvg::tiny_skia::Pixmap> {
+    use resvg::usvg::Node;
+    let tree =
+        resvg::usvg::Tree::from_str(&page.svg, options).map_err(|_| fail("解析漫画排版失败"))?;
+    for run in 0..page.lettering_runs {
+        if let Some(Node::Text(text)) = tree.node_by_id(&format!("lettering-{run}")) {
+            if !text.flattened().children().is_empty()
+                && text
+                    .layouted()
+                    .iter()
+                    .flat_map(|span| &span.positioned_glyphs)
+                    .all(|glyph| glyph.id.0 != 0)
+            {
+                continue;
+            }
+        }
+        return Err(fail(
+            "系统字体无法渲染部分气泡文字。请安装支持该文字的字体（中文可用 Noto Sans CJK SC）后重新导出",
+        ));
+    }
     let mut pixmap = resvg::tiny_skia::Pixmap::new(PAGE_WIDTH as u32, PAGE_HEIGHT as u32)
         .ok_or_else(|| fail("无法分配漫画画布"))?;
     resvg::render(
@@ -930,8 +1167,10 @@ pub fn export(
             .kids(page_refs.iter().copied())
             .count(doc.pages.len() as i32);
     }
+    let options = raster_options();
     for (index, page) in doc.pages.iter().enumerate() {
-        let pixmap = raster(&page_svg(conn, root, pid, &doc, &page.id)?)?;
+        let pixmap = raster(&build_page_svg(conn, root, pid, &doc, &page.id)?, &options)
+            .map_err(|error| fail(format!("第 {} 页：{error}", index + 1)))?;
         if format == "png" {
             let path = directory.join(format!("page-{:03}.png", index + 1));
             pixmap
@@ -991,6 +1230,8 @@ mod tests {
             script: "雨夜来信".into(),
             style: "黑白漫画".into(),
             reading_direction: "rtl".into(),
+            outline_id: None,
+            references: vec![],
             cast: vec![],
             pages: vec![ComicPage {
                 id: id(),
@@ -1017,6 +1258,66 @@ mod tests {
             }],
             revision: 0,
             updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn image_sizes_use_page_geometry_and_choose_supported_aspects() {
+        let mut doc = document();
+        let panel = &mut doc.pages[0].panels[0];
+        panel.rect.width = 0.8;
+        panel.rect.height = 0.8;
+        let mut config = ComicImageConfig::default();
+        let portrait = panel_aspect_ratio(panel);
+        assert_eq!(image_request_sizes(&config, portrait)[0], "832x1216");
+        panel.rect.height = 0.25;
+        let wide = panel_aspect_ratio(panel);
+        assert_eq!(image_request_sizes(&config, wide)[0], "1536x704");
+        assert_eq!(image_request_sizes(&config, 1.0)[0], "1024x1024");
+        assert_eq!(image_request_sizes(&config, 100.0)[0], "2048x256");
+        config.supported_sizes = vec!["1024x1024".into(), "1536x1024".into(), "1024x1536".into()];
+        assert_eq!(image_request_sizes(&config, wide), ["1536x1024"]);
+        assert_eq!(image_request_sizes(&config, portrait), ["1024x1536"]);
+    }
+
+    fn lettering_test_page() -> ComicPageSvg {
+        let mut page = ComicPageSvg {
+            svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1700"><rect width="1200" height="1700" fill="white"/>"#.into(),
+            lettering_runs: 0,
+        };
+        push_lettering(&mut page, 300.0, 200.0, 36.0, "雨夜来信");
+        push_lettering(&mut page, 600.0, 200.0, 36.0, "明");
+        push_lettering(&mut page, 600.0, 244.0, 36.0, "天");
+        page.svg.push_str("</svg>");
+        page
+    }
+
+    #[test]
+    fn comic_export_rejects_missing_lettering_fonts() {
+        let error = raster(&lettering_test_page(), &resvg::usvg::Options::default()).unwrap_err();
+        assert!(error.to_string().contains("无法渲染部分气泡文字"));
+    }
+
+    #[test]
+    fn comic_export_rasterizes_horizontal_and_vertical_chinese() {
+        let options = raster_options();
+        if !options.fontdb.faces().any(|face| {
+            LETTERING_FAMILIES
+                .split(", ")
+                .any(|family| face.families.iter().any(|(name, _)| name == family))
+        }) {
+            eprintln!(
+                "Skipping Chinese lettering raster test: no supported CJK test font installed"
+            );
+            return;
+        }
+        let page = raster(&lettering_test_page(), &options).unwrap();
+        for (x, y) in [(300, 200), (600, 200), (600, 244)] {
+            let dark_pixels = (y - 21..y + 21)
+                .flat_map(|row| (x - 21..x + 21).map(move |col| (col, row)))
+                .filter(|&(col, row)| page.pixel(col, row).is_some_and(|p| p.red() < 128))
+                .count();
+            assert!(dark_pixels > 30, "missing visible lettering at ({x}, {y})");
         }
     }
 
@@ -1201,8 +1502,8 @@ mod tests {
             let config = ComicImageConfig {
                 base_url: format!("http://{address}/v1/images/generations"),
                 model: "image-test".into(),
-                size: "1024x1024".into(),
                 has_api_key: true,
+                ..Default::default()
             };
             let result = test_image_service(&config, "image-fixture-key").await;
             assert_eq!(result.ok, ok);
@@ -1212,12 +1513,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compatible_image_api_retries_transient_errors_and_parses_base64() {
+    async fn compatible_image_api_uses_panel_size_and_falls_back_on_size_rejection() {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let worker = std::thread::spawn(move || {
-            for status in [429, 200] {
+            for (status, size) in [(429, "1536x704"), (400, "1536x704"), (200, "1792x1024")] {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1245,10 +1546,11 @@ mod tests {
                 let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(value["model"], "image-test");
                 assert_eq!(value["n"], 1);
-                let response = if status == 200 {
-                    r#"{"data":[{"b64_json":"aW1hZ2U="}]}"#
-                } else {
-                    "{}"
+                assert_eq!(value["size"], size);
+                let response = match status {
+                    200 => r#"{"data":[{"b64_json":"aW1hZ2U="}]}"#,
+                    400 => r#"{"error":{"param":"size","message":"provider-private-detail"}}"#,
+                    _ => "{}",
                 };
                 write!(stream,"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
             }
@@ -1256,13 +1558,19 @@ mod tests {
         let config = ComicImageConfig {
             base_url: format!("http://{address}/v1"),
             model: "image-test".into(),
-            size: "1024x1024".into(),
             has_api_key: true,
+            ..Default::default()
         };
+        let mut doc = document();
+        doc.pages[0].panels[0].rect.height = 0.30;
+        let panel = &doc.pages[0].panels[0];
         let bytes = generate_image(
             &config,
             "test-placeholder-key",
-            "rainy station",
+            &PanelDrawing {
+                prompt: panel_prompt(&doc, panel),
+                ratio: panel_aspect_ratio(panel),
+            },
             Arc::new(AtomicBool::new(false)),
         )
         .await

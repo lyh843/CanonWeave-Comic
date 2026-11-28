@@ -216,19 +216,20 @@ export const commands = {
 	storyThreadDelete: (id: string) => typedError<null, string>(__TAURI_INVOKE("story_thread_delete", { id })),
 	craftReport: () => typedError<CraftReport, string>(__TAURI_INVOKE("craft_report")),
 	workflowPipeline: () => typedError<WorkflowPipeline, string>(__TAURI_INVOKE("workflow_pipeline")),
-	comicEpisodes: () => typedError<ComicEpisode[], string>(__TAURI_INVOKE("comic_episodes")),
-	comicEpisodeSave: (input: ComicEpisode) => typedError<ComicEpisode, string>(__TAURI_INVOKE("comic_episode_save", { input })),
-	comicImageConfig: () => __TAURI_INVOKE<ComicImageConfig>("comic_image_config"),
-	comicImageConfigSave: (input: ComicImageConfigInput) => typedError<ComicImageConfig, string>(__TAURI_INVOKE("comic_image_config_save", { input })),
+	comicEpisodes: () => typedError<ComicEpisode_Serialize[], string>(__TAURI_INVOKE("comic_episodes")),
+	comicEpisodeSave: (input: ComicEpisode_Deserialize) => typedError<ComicEpisode_Serialize, string>(__TAURI_INVOKE("comic_episode_save", { input })),
+	comicProjectSources: () => typedError<ComicProjectSources, string>(__TAURI_INVOKE("comic_project_sources")),
+	comicImageConfig: () => __TAURI_INVOKE<ComicImageConfig_Serialize>("comic_image_config"),
+	comicImageConfigSave: (input: ComicImageConfigInput) => typedError<ComicImageConfig_Serialize, string>(__TAURI_INVOKE("comic_image_config_save", { input })),
 	comicRenders: (episodeId: string) => typedError<ComicRender[], string>(__TAURI_INVOKE("comic_renders", { episodeId })),
 	comicRenderStart: (episodeId: string, panelId: string) => typedError<string, string>(__TAURI_INVOKE("comic_render_start", { episodeId, panelId })),
 	comicRenderCancel: (renderId: string) => typedError<null, string>(__TAURI_INVOKE("comic_render_cancel", { renderId })),
-	comicArtSelect: (renderId: string) => typedError<ComicEpisode, string>(__TAURI_INVOKE("comic_art_select", { renderId })),
+	comicArtSelect: (renderId: string) => typedError<ComicEpisode_Serialize, string>(__TAURI_INVOKE("comic_art_select", { renderId })),
 	comicAssetData: (renderId: string) => typedError<string, string>(__TAURI_INVOKE("comic_asset_data", { renderId })),
-	comicPreview: (input: ComicEpisode, pageId: string) => typedError<string, string>(__TAURI_INVOKE("comic_preview", { input, pageId })),
+	comicPreview: (input: ComicEpisode_Deserialize, pageId: string) => typedError<string, string>(__TAURI_INVOKE("comic_preview", { input, pageId })),
 	comicChecks: (episodeId: string) => typedError<ComicCheck[], string>(__TAURI_INVOKE("comic_checks", { episodeId })),
 	comicExport: (episodeId: string, format: string) => typedError<string[], string>(__TAURI_INVOKE("comic_export", { episodeId, format })),
-	comicStoryboardGenerate: (episodeId: string, pageCount: number, instruction: string) => typedError<Candidate, string>(__TAURI_INVOKE("comic_storyboard_generate", { episodeId, pageCount, instruction })),
+	comicStoryboardGenerate: (episodeId: string, pageCount: number, instruction: string, finishEpisode: boolean | null) => typedError<Candidate, string>(__TAURI_INVOKE("comic_storyboard_generate", { episodeId, pageCount, instruction, finishEpisode })),
 	comicArtImport: (episodeId: string, panelId: string, path: string) => typedError<null, string>(__TAURI_INVOKE("comic_art_import", { episodeId, panelId, path })),
 	comicRenderPage: (episodeId: string, pageId: string) => typedError<string[], string>(__TAURI_INVOKE("comic_render_page", { episodeId, pageId })),
 	embeddingCredentialsGet: () => typedError<EmbeddingCredentials, string>(__TAURI_INVOKE("embedding_credentials_get")),
@@ -554,11 +555,29 @@ export type ComicBubble = {
 	tailY: number | null,
 };
 
-export type ComicCast = {
+export type ComicCast = ComicCast_Serialize | ComicCast_Deserialize;
+
+export type ComicCast_Deserialize = {
 	id: string,
 	name: string,
 	appearance: string,
 	outfit: string,
+	sourceCharacterId?: string | null,
+};
+
+export type ComicCast_Serialize = {
+	id: string,
+	name: string,
+	appearance: string,
+	outfit: string,
+	sourceCharacterId?: string | null,
+};
+
+export type ComicChapterSource = {
+	id: string,
+	label: string,
+	title: string,
+	script: string,
 };
 
 export type ComicCheck = {
@@ -568,30 +587,57 @@ export type ComicCheck = {
 	message: string,
 };
 
-export type ComicEpisode = {
+export type ComicEpisode = ComicEpisode_Serialize | ComicEpisode_Deserialize;
+
+export type ComicEpisode_Deserialize = {
 	id?: string,
 	title: string,
 	script: string,
 	style: string,
 	readingDirection: string,
-	cast?: ComicCast[],
+	outlineId?: string | null,
+	references?: ComicReference[],
+	cast?: ComicCast_Deserialize[],
 	pages: ComicPage[],
 	revision?: number,
 	updatedAt?: string,
 };
 
-export type ComicImageConfig = {
-	baseUrl: string,
-	model: string,
-	size: string,
-	hasApiKey: boolean,
+export type ComicEpisode_Serialize = {
+	id: string,
+	title: string,
+	script: string,
+	style: string,
+	readingDirection: string,
+	outlineId?: string | null,
+	references?: ComicReference[],
+	cast: ComicCast_Serialize[],
+	pages: ComicPage[],
+	revision: number,
+	updatedAt: string,
 };
+
+export type ComicImageConfig = ComicImageConfig_Serialize | ComicImageConfig_Deserialize;
 
 export type ComicImageConfigInput = {
 	baseUrl: string,
 	model: string,
-	size: string,
+	supportedSizes?: string[],
 	apiKey: string | null,
+};
+
+export type ComicImageConfig_Deserialize = {
+	baseUrl: string,
+	model: string,
+	supportedSizes?: string[],
+	hasApiKey: boolean,
+};
+
+export type ComicImageConfig_Serialize = {
+	baseUrl: string,
+	model: string,
+	supportedSizes: string[],
+	hasApiKey: boolean,
 };
 
 export type ComicPage = {
@@ -615,11 +661,30 @@ export type ComicPanel = {
 	selectedRenderId?: string | null,
 };
 
+export type ComicProjectSources = {
+	chapters: ComicChapterSource[],
+	characters: Entity[],
+	references: ComicReferenceOption[],
+};
+
 export type ComicRect = {
 	x: number | null,
 	y: number | null,
 	width: number | null,
 	height: number | null,
+};
+
+export type ComicReference = {
+	kind: ComicReferenceKind,
+	id: string,
+};
+
+export type ComicReferenceKind = "knowledge" | "promise" | "event";
+
+export type ComicReferenceOption = {
+	reference: ComicReference,
+	title: string,
+	summary: string,
 };
 
 export type ComicRender = {

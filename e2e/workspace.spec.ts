@@ -604,7 +604,7 @@ async function installMock(page: import("@playwright/test").Page) {
             case "embedding_credentials_get":
               return { useTextKey: true, hasApiKey: false };
             case "comic_image_config":
-              return { baseUrl: "https://images.example/v1", model: "image-model", size: "1024x1024", hasApiKey: true };
+              return { baseUrl: "https://images.example/v1", model: "image-model", supportedSizes: [], hasApiKey: true };
             case "embedding_test":
               return {
                 ok: true,

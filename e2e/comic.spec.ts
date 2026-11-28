@@ -42,7 +42,7 @@ async function mockComic(page: Page, hasProject = true) {
     let config = {
       baseUrl: "https://images.example/v1",
       model: "qwen-image-3.0-pro",
-      size: "1024x1024",
+      supportedSizes: [],
       hasApiKey: true,
     };
     let callbacks = 0;
@@ -76,6 +76,8 @@ async function mockComic(page: Page, hasProject = true) {
       failTextSave: false,
       failImageSave: false,
       failEmbeddingSave: false,
+      savedEpisode: null as any,
+      storyboardRequest: null as any,
     };
     (window as any).__comicState = state;
     const canvas = window.document.createElement("canvas");
@@ -229,13 +231,23 @@ async function mockComic(page: Page, hasProject = true) {
             };
           case "comic_episodes":
             return [clone(document)];
+          case "comic_project_sources":
+            return {
+              chapters: [{ id: "chapter-1", label: "第 1 章 · 未来的信", title: "未来的信", script: "核心冲突：信来自明天\n章末钩子：空轨上亮起车灯" }],
+              characters: [{ id: "project-lin", canonicalName: "林澈" }],
+              references: [{ reference: { kind: "knowledge", id: "ticket" }, title: "湿车票", summary: "票角焦黑" }],
+            };
           case "comic_episode_save":
             document = {
               ...clone(args.input),
               id: args.input.id || "new",
               revision: document.revision + 1,
             };
+            state.savedEpisode = clone(document);
             return clone(document);
+          case "comic_storyboard_generate":
+            state.storyboardRequest = clone(args);
+            return {};
           case "comic_renders":
             return clone(jobs);
           case "comic_checks":
@@ -260,7 +272,7 @@ async function mockComic(page: Page, hasProject = true) {
             config = {
               baseUrl: args.input.baseUrl,
               model: args.input.model,
-              size: args.input.size,
+              supportedSizes: args.input.supportedSizes,
               hasApiKey: !!state.imageKey,
             };
             return config;
@@ -496,6 +508,35 @@ test("comic page batch shows queued jobs and permits cancellation", async ({
   await expect(page.getByRole("button", { name: "绘制这一格" })).toBeEnabled();
 });
 
+test("an outline, project character and prop are saved with a comic storyboard request", async ({ page }) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "漫画工坊", exact: true }).click();
+  await page.getByRole("button", { name: "新建漫画话", exact: true }).click();
+  await page.getByLabel("关联章节大纲", { exact: true }).selectOption("chapter-1");
+  await expect(page.getByLabel("新话标题")).toHaveValue("未来的信");
+  await page.getByRole("button", { name: "创建", exact: true }).click();
+  await expect(page.getByLabel("本话脚本")).toHaveValue(/章末钩子：空轨上亮起车灯/);
+  await page.getByText("本话资料 · 已引用 0 / 12").click();
+  await page.getByLabel("引用本话资料").selectOption("knowledge:ticket");
+  await page.getByRole("button", { name: "角色", exact: true }).click();
+  await page.getByLabel("从项目人物添加").selectOption("project-lin");
+  await expect(page.getByText("关联项目人物：林澈")).toBeVisible();
+  await page.getByLabel("林澈的外貌").fill("左眉浅疤，黑短发");
+  await page.getByRole("button", { name: "脚本", exact: true }).click();
+  await page.getByRole("button", { name: "生成分页分镜", exact: true }).click();
+  await page.getByLabel("本批写到话末（使用章末钩子）").uncheck();
+  await page.getByRole("button", { name: "生成候选", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => {
+    const { savedEpisode, storyboardRequest } = (window as any).__comicState;
+    return { outlineId: savedEpisode.outlineId, cast: savedEpisode.cast, references: savedEpisode.references, storyboardRequest };
+  })).toMatchObject({
+    outlineId: "chapter-1",
+    cast: [{ name: "林澈", sourceCharacterId: "project-lin", appearance: "左眉浅疤，黑短发" }],
+    references: [{ kind: "knowledge", id: "ticket" }],
+    storyboardRequest: { episodeId: "new", finishEpisode: false },
+  });
+});
+
 test("model settings expose and preserve independent text, image and embedding keys", async ({
   page,
 }) => {
@@ -510,6 +551,13 @@ test("model settings expose and preserve independent text, image and embedding k
   await page
     .getByLabel("生图 API Key", { exact: true })
     .fill("image-only-fixture");
+  await expect(
+    page.getByText("生图尺寸按每个分格的宽高比自动匹配。"),
+  ).toBeVisible();
+  await page.getByText("尺寸兼容设置", { exact: true }).click();
+  await page
+    .getByLabel("服务支持的尺寸", { exact: true })
+    .fill("1536x1024，1024x1536");
   await page.getByRole("button", { name: "保存文本配置" }).click();
   await expect(page.getByLabel("文本 API Key", { exact: true })).toHaveValue(
     "",
@@ -524,6 +572,9 @@ test("model settings expose and preserve independent text, image and embedding k
   await expect(page.getByLabel("生图 API Key", { exact: true })).toHaveValue(
     "",
   );
+  expect(
+    await page.evaluate(() => (window as any).__comicState.savedConfig.supportedSizes),
+  ).toEqual(["1536x1024", "1024x1536"]);
   await page.getByLabel("Embedding 模式", { exact: true }).selectOption("api");
   await page.getByLabel("Embedding 模型", { exact: true }).fill("embed-model");
   await page

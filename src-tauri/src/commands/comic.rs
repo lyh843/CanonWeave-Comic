@@ -15,6 +15,14 @@ pub fn comic_episodes(state: State<'_, AppState>) -> IpcResult<Vec<ComicEpisode>
 
 #[tauri::command]
 #[specta::specta]
+pub fn comic_project_sources(state: State<'_, AppState>) -> IpcResult<ComicProjectSources> {
+    state
+        .with_project(|p| crate::comic_sources::catalog(&p.conn, &p.summary.id))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn comic_episode_save(
     state: State<'_, AppState>,
     input: ComicEpisode,
@@ -84,16 +92,16 @@ fn enqueue(
         .cancellations
         .lock()
         .map_err(|_| "取消状态锁已损坏".to_string())?;
-    let (root, pid, rid, prompt) = state
+    let (root, pid, rid, drawing) = state
         .with_project(|p| {
-            let (rid, prompt) = comic::start_render(
+            let (rid, drawing) = comic::start_render(
                 &p.conn,
                 &p.summary.id,
                 &episode_id,
                 &panel_id,
                 &config.model,
             )?;
-            Ok((p.root.clone(), p.summary.id.clone(), rid, prompt))
+            Ok((p.root.clone(), p.summary.id.clone(), rid, drawing))
         })
         .map_err(|e| e.to_string())?;
     cancellations.insert(format!("comic:{rid}"), cancel.clone());
@@ -112,7 +120,7 @@ fn enqueue(
                 if !comic::begin_render(&conn,&rid)? { return Err(crate::error::AppError::Message("任务已取消或中断".into())); }
             }
             let _=app.emit("comic://changed",serde_json::json!({"episodeId":episode_id,"renderId":rid}));
-            comic::generate_image(&config, &key, &prompt, cancel.clone()).await
+            comic::generate_image(&config, &key, &drawing, cancel.clone()).await
         }.await;
         let completed = (|| -> crate::error::AppResult<()> {
             let conn = crate::db::open(&root.join("narrative.sqlite"))?;
@@ -321,6 +329,7 @@ pub async fn comic_storyboard_generate(
     episode_id: String,
     page_count: i32,
     instruction: String,
+    finish_episode: Option<bool>,
 ) -> IpcResult<Candidate> {
     if !(1..=12).contains(&page_count) {
         return Err("每批生成 1–12 页，可分批追加，不限制整话总页数".into());
@@ -329,18 +338,30 @@ pub async fn comic_storyboard_generate(
     let (root, pid, mut doc, context) = state
         .with_project(|p| {
             let doc = comic::get(&p.conn, &p.summary.id, &episode_id)?;
-            let guide = crate::craft::guide(&p.conn, &p.summary.id)?;
-            let characters = crate::entities::list(&p.conn, &p.summary.id, None)?;
-            Ok((
-                p.root.clone(),
-                p.summary.id.clone(),
-                doc,
-                serde_json::json!({"guide":guide,"characters":characters}),
-            ))
+            let context = crate::comic_sources::storyboard_context(&p.conn, &p.summary.id, &doc)?;
+            Ok((p.root.clone(), p.summary.id.clone(), doc, context))
         })
         .map_err(|e| e.to_string())?;
     let example = serde_json::json!({"pages":[{"title":"开场","hook":"翻页悬念","panels":[{"purpose":"建立悬念","shot":"wide","description":"具体画面、动作与表情","castIds":[],"rect":{"x":0.04,"y":0.04,"width":0.92,"height":0.42},"bubbles":[{"kind":"speech","speaker":"","text":"简短对白","rect":{"x":0.1,"y":0.1,"width":0.25,"height":0.1},"fontSize":26,"vertical":false,"tailX":0.3,"tailY":0.3}]}]}]});
-    let messages=vec![crate::llm::ChatTurn::system(format!("你是漫画编剧和分镜师。输出严格 JSON，格式参考：{example}。本批必须恰好 {page_count} 页，追加到现有页面后。每格一个可画动作；页内 panels 数组按阅读顺序排列，阅读方向遵守项目配置。所有 rect 和尾巴坐标按整页 0–1 归一化，格子不重叠并留白边。每页格数依叙事需要安排，不固定。castIds 只能引用已有角色视觉档案 ID；没有视觉档案时留空，不编造 ID。对白短，气泡有足够空间，不要把对白写入画面描述。不要返回 selectedRenderId、revision 或任何图片路径。遵守作者守则，以已确认人物资料为依据，缺少核心取舍时保留为建议。")),crate::llm::ChatTurn::user(format!("当前这一话（已有页面保留）：{}\n项目资料：{}\n本批要求：{}",serde_json::to_string(&doc).map_err(|e| e.to_string())?,context,instruction))];
+    let pacing = match finish_episode {
+        Some(true) => "本批是本话结尾：若章纲有章末钩子，用末页可视化呈现，填写末页 hook。",
+        Some(false) => "本批不是本话结尾：只推进到本批指定的情节，留出续接空间，不提前演出章末钩子或揭示后续秘密。",
+        None => "依本批要求分配进度；只有在这一批写到话末时，才呈现章末钩子。",
+    };
+    let messages = vec![
+        crate::llm::ChatTurn::system(format!(
+            "你是漫画编剧和分镜师。输出严格 JSON，格式参考：{example}。本批必须恰好 {page_count} 页，追加到现有页面后。\n\
+             每格一个可画动作；按本话阅读方向排列 panels。所有 rect 和尾巴坐标按整页 0–1 归一化，格子不重叠并留白边；每页格数按叙事决定。\n\
+             castIds 只能引用本话角色视觉档案的 ID，不使用项目人物 ID。气泡说话人用视觉档案中的姓名，不附加括号和别名。对白短，气泡留足空间，不把对白写入画面描述。情节必须读懂的日期、站名等文字由对白或旁白给出；画面描述不要要求生图生成可辨识文字。\n\
+             遵守作者守则，以作者编辑的本话脚本与本批要求为叙事范围。用关联章纲把握因果和读者揭示顺序；用已关联人物的动机、言语习惯和禁忌保持一致。\n\
+             只在当前剧情需要时使用选定的设定、事件和伏笔；把应入画的细节写进画面描述，不能只写成资料名称。引用伏笔并不授权提前兑现；按章纲及兑现时机控制揭示。{pacing}\n\
+             不要返回 selectedRenderId、revision 或图片路径。"
+        )),
+        crate::llm::ChatTurn::user(format!(
+            "当前这一话（已有页面保留）：{}\n本话关联项目资料：{context}\n本批要求：{instruction}",
+            serde_json::to_string(&doc).map_err(|e| e.to_string())?,
+        )),
+    ];
     let raw = client
         .complete_streaming(&messages, 12000)
         .await

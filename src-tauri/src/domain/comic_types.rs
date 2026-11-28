@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 pub struct ComicImageConfig {
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub supported_sizes: Vec<String>,
+    // Retain an older installation's known working size for automatic fallback.
+    #[specta(skip)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub size: String,
     pub has_api_key: bool,
 }
@@ -14,7 +19,8 @@ impl Default for ComicImageConfig {
         Self {
             base_url: String::new(),
             model: "qwen-image-3.0-pro".into(),
-            size: "1024x1024".into(),
+            supported_sizes: Vec::new(),
+            size: String::new(),
             has_api_key: false,
         }
     }
@@ -25,7 +31,8 @@ impl Default for ComicImageConfig {
 pub struct ComicImageConfigInput {
     pub base_url: String,
     pub model: String,
-    pub size: String,
+    #[serde(default)]
+    pub supported_sizes: Vec<String>,
     pub api_key: Option<String>,
 }
 
@@ -45,6 +52,48 @@ pub struct ComicCast {
     pub name: String,
     pub appearance: String,
     pub outfit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_character_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ComicReferenceKind {
+    Knowledge,
+    Promise,
+    Event,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ComicReference {
+    pub kind: ComicReferenceKind,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ComicReferenceOption {
+    pub reference: ComicReference,
+    pub title: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ComicChapterSource {
+    pub id: String,
+    pub label: String,
+    pub title: String,
+    pub script: String,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ComicProjectSources {
+    pub chapters: Vec<ComicChapterSource>,
+    pub characters: Vec<super::Entity>,
+    pub references: Vec<ComicReferenceOption>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -112,6 +161,10 @@ pub struct ComicEpisode {
     pub script: String,
     pub style: String,
     pub reading_direction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ComicReference>,
     #[serde(default)]
     pub cast: Vec<ComicCast>,
     pub pages: Vec<ComicPage>,
