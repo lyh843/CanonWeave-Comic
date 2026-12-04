@@ -45,7 +45,10 @@ import {
   type ComicPanel,
   type ComicProjectSources,
   type ComicRect,
+  type ComicQueueItem,
   type ComicRender,
+  type ComicVisualState,
+  type ComicVisualUpdate,
 } from "@/lib/ipc";
 import { useAppStore } from "@/stores/ui";
 import { ComicCanvas } from "./ComicCanvas";
@@ -107,7 +110,9 @@ export function ComicPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [renders, setRenders] = useState<ComicRender[]>([]);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [queue, setQueue] = useState<{ episodeId: string; items: ComicQueueItem[] } | null>(null);
   const [checks, setChecks] = useState<ComicCheck[]>([]);
+  const [visual, setVisual] = useState<{ episodeId: string; state: ComicVisualState } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -137,6 +142,7 @@ export function ComicPage() {
   const panel = page?.panels.find(
     (p) => p.id === selectedId || p.bubbles.some((b) => b.id === selectedId),
   );
+  const visualState = visual?.episodeId === doc?.id ? visual?.state : undefined;
   const bubble = panel?.bubbles.find((b) => b.id === selectedId);
   const object = bubble ?? panel;
   const currentRenders = renders.filter((r) => r.panelId === panel?.id);
@@ -161,14 +167,18 @@ export function ComicPage() {
     const list = await ipc.comicEpisodes();
     setEpisodes(list);
     if (eid) {
-      const [jobs, pending, issues] = await Promise.all([
+      const [jobs, pending, issues, visualState, items] = await Promise.all([
         ipc.comicRenders(eid),
         ipc.candidateList("pending", "comic_storyboard"),
         ipc.comicChecks(eid),
+        ipc.comicVisualState(eid),
+        ipc.comicQueueItems(eid),
       ]);
       setRenders(jobs);
       setCandidates(pending.filter((c) => c.payload.id === eid));
       setChecks(issues);
+      setQueue({ episodeId: eid, items });
+      setVisual({ episodeId: eid, state: visualState });
     }
     return list;
   }, []);
@@ -333,6 +343,27 @@ export function ComicPage() {
       notify("漫画分镜已保存");
     });
   const ensureSaved = async () => (dirty ? persist() : doc);
+  const updateVisual = (update: ComicVisualUpdate) =>
+    run("visual", async () => {
+      const value = await ensureSaved();
+      if (!value) return;
+      const result = await ipc.comicVisualUpdate(value.id, update);
+      setVisual({ episodeId: value.id, state: result });
+      await refresh(value.id);
+      setExports([]);
+      notify(update.kind === "approveTrial" ? "已确认这格试画" : "角色视觉设置已保存");
+    });
+  const importReference = async (castId: string) => {
+    try {
+      const path = await open({
+        multiple: false,
+        filters: [{ name: "角色参考图", extensions: ["png", "jpg", "jpeg", "webp"] }],
+      });
+      if (typeof path === "string") await updateVisual({ kind: "importReference", castId, path });
+    } catch (error) {
+      setError(message(error));
+    }
+  };
   const switchEpisode = (id: string) => {
     if (dirty && !window.confirm("放弃未保存修改并切换话？")) return;
     const value = episodes.find((e) => e.id === id);
@@ -428,6 +459,12 @@ export function ComicPage() {
         await refresh(value.id);
       }
     });
+  const openPanel = (pageId: string, panelId: string) => {
+    setPreview(false);
+    setPageId(pageId);
+    setSelectedId(panelId);
+    setTab("panel");
+  };
   const reportError = useCallback((value: string) => setError(value), []);
 
   if (loading)
@@ -701,11 +738,8 @@ export function ComicPage() {
                       if (!value) return;
                       const jobs = await ipc.comicRenderPage(value.id, page.id);
                       await refresh(value.id);
-                      notify(
-                        jobs.length
-                          ? `已排队 ${jobs.length} 格`
-                          : "本页没有需要绘制的分格",
-                      );
+                      if (!jobs.length) setTab("checks");
+                      notify(jobs.length ? `已排队 ${jobs.length} 格` : "本页暂无可入队的缺图分格");
                     })
                   }
                 >
@@ -1028,6 +1062,40 @@ export function ComicPage() {
                                 ))}
                               </div>
                             </Field>
+                          )}
+                          {visualState && panel.castIds.map((castId) => {
+                            const name = doc.cast.find((cast) => cast.id === castId)?.name;
+                            if (!name) return null;
+                            const appearance = visualState.panelLooks.find(
+                              (look) => look.panelId === panel.id && look.castId === castId,
+                            )?.appearance ?? "";
+                            return (
+                              <VisualTextForm
+                                key={JSON.stringify([panel.id, castId, appearance])}
+                                label={`${name}的本格造型`}
+                                value={appearance}
+                                placeholder="换装、伤痕或随身物"
+                                button="保存本格造型"
+                                disabled={!!busy}
+                                onSave={(appearance) => void updateVisual({ kind: "panelLook", panelId: panel.id, castId, appearance })}
+                              />
+                            );
+                          })}
+                          {visualState?.referenceMode && panel.castIds.some((castId) =>
+                            visualState.profiles.some((profile) => profile.castId === castId && profile.referenceHash),
+                          ) && (
+                            <div className="comic-settings-fields">
+                              <span className="comic-muted">
+                                请核对近景、远景与双人同框中的辨识特征和服装，再确认试画并批量绘制。
+                              </span>
+                              <Button
+                                size="sm"
+                                disabled={!!busy || !panel.selectedRenderId}
+                                onClick={() => void updateVisual({ kind: "approveTrial", panelId: panel.id })}
+                              >
+                                确认所选画面的试画
+                              </Button>
+                            </div>
                           )}
                           <div className="comic-action-row">
                             <Button
@@ -1427,6 +1495,20 @@ export function ComicPage() {
                       <Plus size={16} />
                     </IconButton>
                   </div>
+                  {visualState && (
+                    <Field label="参考图生图">
+                      <label className="comic-source-row">
+                        <input
+                          type="checkbox"
+                          checked={visualState.referenceMode}
+                          disabled={!!busy}
+                          onChange={(e) => void updateVisual({ kind: "mode", enabled: e.target.checked })}
+                        />
+                        <span>为当前分支启用参考图</span>
+                      </label>
+                      <span className="comic-muted">启用后，有参考图的分格会将图片发送到已配置生图服务的 /images/edits 接口。</span>
+                    </Field>
+                  )}
                   <Field label="从项目人物添加">
                     <select
                       aria-label="从项目人物添加"
@@ -1445,6 +1527,23 @@ export function ComicPage() {
                     <CastEditor
                       key={character.id}
                       character={character}
+                      visual={visualState?.profiles.find((profile) => profile.castId === character.id)}
+                      visualReady={!!visualState}
+                      trialStatus={visualState?.referenceMode && visualState.profiles.some((profile) =>
+                        profile.castId === character.id && profile.referenceHash,
+                      ) ? (visualState.approvedTrials.includes(character.id) ? "本话试画已确认" : "本话待确认试画") : undefined}
+                      busy={!!busy}
+                      onSaveAppearance={(appearance) => void updateVisual({ kind: "profile", castId: character.id, appearance })}
+                      onImportReference={() => void importReference(character.id)}
+                      onClearReference={() => {
+                        if (window.confirm(`移除“${character.name}”的参考图？`))
+                          void updateVisual({ kind: "clearReference", castId: character.id });
+                      }}
+                      onUseSelected={panel?.selectedRenderId && panel.castIds.length === 1 && panel.castIds[0] === character.id
+                        ? () => void updateVisual({ kind: "useSelectedReference", castId: character.id, panelId: panel.id })
+                        : undefined}
+                      loadReference={() => ipc.comicVisualReference(doc.id, character.id)}
+                      onError={reportError}
                       sourceName={character.sourceCharacterId ? sources?.characters.find((person) => person.id === character.sourceCharacterId)?.canonicalName : undefined}
                       onUnlink={() => edit((next) => {
                         const profile = next.cast.find((item) => item.id === character.id);
@@ -1489,14 +1588,30 @@ export function ComicPage() {
                       onClick={() =>
                         void run("checks", async () => {
                           const value = await ensureSaved();
-                          if (value) setChecks(await ipc.comicChecks(value.id));
+                          if (value) await refresh(value.id);
                         })
                       }
                     >
                       <RefreshCw size={14} />
                     </IconButton>
                   </div>
-                  {dirty && <div className="comic-muted">有未保存修改</div>}
+                  {dirty && <div className="comic-muted">保存修改并重新检查后可勾选分格。</div>}
+                  {queue?.episodeId === doc.id && (
+                    <DrawingQueue
+                      key={doc.id}
+                      items={queue.items}
+                      disabled={dirty || !!busy}
+                      onOpenPanel={openPanel}
+                      onQueue={(selections) => run("queue", async () => {
+                        try {
+                          const jobs = await ipc.comicQueueSelected(doc.id, selections);
+                          notify(`已排队 ${jobs.length} 格`);
+                        } finally {
+                          await refresh(doc.id);
+                        }
+                      })}
+                    />
+                  )}
                   {checks.length === 0 ? (
                     <div className="comic-check-pass">
                       <Check size={19} />
@@ -1507,11 +1622,7 @@ export function ComicPage() {
                       <button
                         key={i}
                         className={`comic-check ${check.severity}`}
-                        onClick={() => {
-                          setPageId(check.pageId);
-                          setSelectedId(check.panelId);
-                          setTab("panel");
-                        }}
+                        onClick={() => openPanel(check.pageId, check.panelId)}
                       >
                         <strong>
                           {check.severity === "error" ? "待处理" : "留意"}
@@ -1683,19 +1794,137 @@ function NumberField({
     </Field>
   );
 }
+const queueStatus: Record<string, string> = {
+  ready: "可入队",
+  trial: "待试画",
+  description: "缺画面描述",
+  running: "已入队",
+  review: "有画面待选",
+};
+
+function DrawingQueue({ items, disabled, onOpenPanel, onQueue }: {
+  items: ComicQueueItem[];
+  disabled: boolean;
+  onOpenPanel: (pageId: string, panelId: string) => void;
+  onQueue: (selections: { panelId: string; inputHash: string }[]) => Promise<void>;
+}) {
+  const [selected, setSelected] = useState<Record<string, string>>({});
+  const ready = items.filter((item) => item.status === "ready");
+  const selections = ready.filter((item) => selected[item.panelId] === item.inputHash)
+    .map(({ panelId, inputHash }) => ({ panelId, inputHash }));
+  const trials = new Map<string, ComicQueueItem["trials"][number]>();
+  for (const item of items) {
+    for (const trial of item.trials) {
+      trials.set(JSON.stringify([trial.panelId, trial.label]), trial);
+    }
+  }
+  if (!items.length) return null;
+  return (
+    <section className="comic-settings-fields" aria-label="绘制与重绘清单">
+      <h3>绘制与重绘清单</h3>
+      {trials.size > 0 && (
+        <div className="comic-settings-fields">
+          <span className="comic-muted">待确认试画</span>
+          {[...trials.values()].map((trial) => (
+            <Button key={JSON.stringify([trial.panelId, trial.label])} size="sm"
+              onClick={() => onOpenPanel(trial.pageId, trial.panelId)}>
+              {trial.label}
+            </Button>
+          ))}
+        </div>
+      )}
+      <div className="comic-action-row">
+        <Button size="sm" disabled={disabled || !ready.length}
+          onClick={() => setSelected(Object.fromEntries(ready.map((item) => [item.panelId, item.inputHash])))}>
+          勾选全部就绪分格
+        </Button>
+        <Button size="sm" tone="primary" disabled={disabled || !selections.length}
+          onClick={() => void onQueue(selections)}>
+          {selections.length ? `确认入队（${selections.length} 格）` : "确认入队"}
+        </Button>
+      </div>
+      {items.map((item) => (
+        <div key={item.panelId} className="comic-check">
+          <div className="comic-source-row">
+            {item.status === "ready" && (
+              <input type="checkbox" aria-label={`勾选${item.location}`} disabled={disabled}
+                checked={selected[item.panelId] === item.inputHash}
+                onChange={(event) => {
+                  const checked = event.target.checked;
+                  setSelected((current) => ({ ...current, [item.panelId]: checked ? item.inputHash : "" }));
+                }} />
+            )}
+            <button type="button" onClick={() => onOpenPanel(item.pageId, item.panelId)}>
+              {item.location}
+            </button>
+            <strong>{queueStatus[item.status]}</strong>
+          </div>
+          <span>{item.reason}</span>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function VisualTextForm({
+  label, value, placeholder, button, disabled, onSave,
+}: {
+  label: string;
+  value: string;
+  placeholder?: string;
+  button: string;
+  disabled: boolean;
+  onSave: (value: string) => void;
+}) {
+  const [text, setText] = useState(value);
+  return (
+    <div className="comic-settings-fields">
+      <Field label={label}>
+        <Textarea aria-label={label} rows={2} value={text} placeholder={placeholder}
+          onChange={(event) => setText(event.target.value)} />
+      </Field>
+      <Button size="sm" disabled={disabled || text.trim() === value} onClick={() => onSave(text)}>
+        {button}
+      </Button>
+    </div>
+  );
+}
+
 function CastEditor({
   character,
   sourceName,
+  visual,
+  visualReady,
+  trialStatus,
+  busy,
+  onSaveAppearance,
+  onImportReference,
+  onClearReference,
+  onUseSelected,
+  loadReference,
+  onError,
   onUnlink,
   onChange,
   onDelete,
 }: {
   character: ComicCast;
   sourceName?: string;
+  visual?: ComicVisualState["profiles"][number];
+  visualReady: boolean;
+  trialStatus?: string;
+  busy: boolean;
+  onSaveAppearance: (appearance: string) => void;
+  onImportReference: () => void;
+  onClearReference: () => void;
+  onUseSelected?: () => void;
+  loadReference: () => Promise<string>;
+  onError: (error: string) => void;
   onUnlink: () => void;
   onChange: (patch: Partial<ComicCast>) => void;
   onDelete: () => void;
 }) {
+  const [referencePreview, setReferencePreview] = useState<{ hash: string; url: string } | null>(null);
+  const referenceHash = visual?.referenceHash;
   return (
     <section className="comic-cast-editor">
       <div className="comic-property-heading">
@@ -1712,14 +1941,58 @@ function CastEditor({
         <span>{sourceName ? `关联项目人物：${sourceName}` : "原关联人物不可用"}</span>
         <button type="button" onClick={onUnlink}>解除关联</button>
       </div>}
-      <Field label="固定外貌">
-        <Textarea
-          aria-label={`${character.name}的外貌`}
-          rows={3}
-          value={character.appearance}
-          onChange={(e) => onChange({ appearance: e.target.value })}
+      {visual ? (
+        <VisualTextForm
+          key={visual.appearance}
+          label={`${character.name}的外貌`}
+          value={visual.appearance}
+          button="保存确认外貌"
+          disabled={busy}
+          onSave={onSaveAppearance}
         />
-      </Field>
+      ) : (
+        <Field label="固定外貌">
+          <Textarea
+            aria-label={`${character.name}的外貌`}
+            rows={3}
+            value={character.appearance}
+            onChange={(e) => onChange({ appearance: e.target.value })}
+          />
+          {visualReady && <Button size="sm" disabled={busy || !character.appearance.trim()}
+            onClick={() => onSaveAppearance(character.appearance)}>
+            确认角色外貌
+          </Button>}
+        </Field>
+      )}
+      {visualReady && (
+        <div className="comic-settings-fields">
+          <div className="comic-muted">
+            {character.sourceCharacterId ? "确认的固定外貌和参考图按项目人物跨话复用。" : "关联项目人物后可创建跨话复用的视觉档案。"}
+            {trialStatus && ` ${trialStatus}。`}
+          </div>
+          <div className="comic-action-row">
+            <Button size="sm" disabled={busy} onClick={onImportReference}>导入并确认参考图</Button>
+            {onUseSelected && <Button size="sm" disabled={busy} onClick={onUseSelected}>将当前选稿设为参考图</Button>}
+            {referenceHash && <>
+              <Button size="sm" disabled={busy} onClick={() => {
+                if (referencePreview?.hash === referenceHash) {
+                  setReferencePreview(null);
+                } else {
+                  void loadReference().then(
+                    (url) => setReferencePreview({ hash: referenceHash, url }),
+                    (error: unknown) => onError(message(error)),
+                  );
+                }
+              }}>{referencePreview?.hash === referenceHash ? "收起参考图" : "查看参考图"}</Button>
+              <Button size="sm" disabled={busy} onClick={onClearReference}>移除参考图</Button>
+            </>}
+          </div>
+          {referencePreview && referencePreview.hash === referenceHash && (
+            <img style={{ maxWidth: "100%", maxHeight: 240, objectFit: "contain" }}
+              src={referencePreview.url} alt={`${character.name}的参考图`} />
+          )}
+        </div>
+      )}
       <Field label="本话服装">
         <Textarea
           rows={2}

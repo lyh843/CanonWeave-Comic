@@ -1,6 +1,7 @@
 mod commands;
 mod comic;
 mod comic_sources;
+mod comic_visual;
 mod agent;
 mod candidates;
 mod chat;
@@ -105,7 +106,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         comic_renders, comic_render_start, comic_render_cancel, comic_art_select,
         comic_asset_data, comic_preview, comic_checks, comic_export, comic_storyboard_generate,
         comic_art_import, comic_render_page, embedding_credentials_get, embedding_credentials_save,
-        comic_image_test
+        comic_image_test, comic_visual_state, comic_visual_update, comic_visual_reference, comic_queue_items, comic_queue_selected
     ])
 }
 

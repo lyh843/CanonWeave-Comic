@@ -235,6 +235,11 @@ export const commands = {
 	embeddingCredentialsGet: () => typedError<EmbeddingCredentials, string>(__TAURI_INVOKE("embedding_credentials_get")),
 	embeddingCredentialsSave: (useTextKey: boolean, apiKey: string | null) => typedError<EmbeddingCredentials, string>(__TAURI_INVOKE("embedding_credentials_save", { useTextKey, apiKey })),
 	comicImageTest: () => typedError<ModelTestResult, string>(__TAURI_INVOKE("comic_image_test")),
+	comicVisualState: (episodeId: string) => typedError<VisualState, string>(__TAURI_INVOKE("comic_visual_state", { episodeId })),
+	comicVisualUpdate: (episodeId: string, update: VisualUpdate) => typedError<VisualState, string>(__TAURI_INVOKE("comic_visual_update", { episodeId, update })),
+	comicVisualReference: (episodeId: string, castId: string) => typedError<string, string>(__TAURI_INVOKE("comic_visual_reference", { episodeId, castId })),
+	comicQueueItems: (episodeId: string) => typedError<ComicQueueItem[], string>(__TAURI_INVOKE("comic_queue_items", { episodeId })),
+	comicQueueSelected: (episodeId: string, selections: ComicQueueSelection[]) => typedError<string[], string>(__TAURI_INVOKE("comic_queue_selected", { episodeId, selections })),
 };
 
 /* Types */
@@ -667,6 +672,21 @@ export type ComicProjectSources = {
 	references: ComicReferenceOption[],
 };
 
+export type ComicQueueItem = {
+	pageId: string,
+	panelId: string,
+	location: string,
+	reason: string,
+	status: string,
+	inputHash: string,
+	trials: ComicTrialTask[],
+};
+
+export type ComicQueueSelection = {
+	panelId: string,
+	inputHash: string,
+};
+
 export type ComicRect = {
 	x: number | null,
 	y: number | null,
@@ -698,6 +718,12 @@ export type ComicRender = {
 	reviewStatus: string | null,
 	error: string,
 	createdAt: string,
+};
+
+export type ComicTrialTask = {
+	pageId: string,
+	panelId: string,
+	label: string,
 };
 
 export type CommunityReport = {
@@ -1298,6 +1324,12 @@ export type OutlineUpdateInput = {
 	reveal?: string | null,
 };
 
+export type PanelLook = {
+	panelId: string,
+	castId: string,
+	appearance: string,
+};
+
 export type PayoffCheck = {
 	ready: boolean,
 	blockers: string[],
@@ -1419,6 +1451,12 @@ export type PremiseInput = {
 export type PremiseSources = {
 	fieldSources: any,
 	sourceMessageId: string | null,
+};
+
+export type Profile = {
+	castId: string,
+	appearance: string,
+	referenceHash: string | null,
 };
 
 export type ProjectCounts = {
@@ -1806,6 +1844,15 @@ export type TimelineItem = {
 	source: string,
 	detail: string,
 };
+
+export type VisualState = {
+	referenceMode: boolean,
+	profiles: Profile[],
+	panelLooks: PanelLook[],
+	approvedTrials: string[],
+};
+
+export type VisualUpdate = { kind: "mode"; enabled: boolean } | { kind: "profile"; castId: string; appearance: string } | { kind: "importReference"; castId: string; path: string } | { kind: "useSelectedReference"; castId: string; panelId: string } | { kind: "clearReference"; castId: string } | { kind: "panelLook"; panelId: string; castId: string; appearance: string } | { kind: "approveTrial"; panelId: string };
 
 export type VoiceCheck = {
 	characterId: string,

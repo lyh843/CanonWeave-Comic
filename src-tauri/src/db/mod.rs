@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "init", include_str!("../../migrations/001_init.sql")),
@@ -58,7 +58,16 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "harness_craft",
         include_str!("../../migrations/011_harness_craft.sql"),
     ),
-    (12, "comic_studio", include_str!("../../migrations/012_comic_studio.sql")),
+    (
+        12,
+        "comic_studio",
+        include_str!("../../migrations/012_comic_studio.sql"),
+    ),
+    (
+        13,
+        "comic_visual_consistency",
+        include_str!("../../migrations/013_comic_visual_consistency.sql"),
+    ),
 ];
 
 pub fn open(path: &Path) -> AppResult<Connection> {
@@ -130,6 +139,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 5);
+    }
+
+    #[test]
+    fn upgrades_v12_comic_renders_without_changing_input_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("narrative.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);",
+        ).unwrap();
+        for (version, name, sql) in MIGRATIONS.iter().take(12) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migration VALUES (?1,?2,'now')",
+                rusqlite::params![version, name],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO project(id,name,root_path,schema_version,writing_language,mode,created_at,updated_at)
+               VALUES ('p','旧漫画','/tmp/old',12,'zh-CN','idea','now','now');
+             INSERT INTO branch(id,project_id,name,created_at) VALUES ('main-p','p','main','now');
+             INSERT INTO comic_episode VALUES ('e','p','main-p','第一话','{}',1,'now','now');
+             INSERT INTO comic_render (id,project_id,episode_id,panel_id,status,input_hash,prompt,model,created_at)
+               VALUES ('r','p','e','panel','ready','legacy-hash','旧画面','model','now');",
+        ).unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let reopened = open(&path).unwrap();
+            let record: (String, Option<String>) = reopened
+                .query_row(
+                    "SELECT input_hash,visual_inputs FROM comic_render WHERE id='r'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(record, ("legacy-hash".into(), None));
+            let schema: i64 = reopened
+                .query_row("SELECT schema_version FROM project", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(schema, SCHEMA_VERSION);
+        }
     }
 
     #[test]

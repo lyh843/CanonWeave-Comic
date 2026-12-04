@@ -30,6 +30,8 @@ import {
   type AgentRunCreateInput,
   type StoryThreadInput,
   type ComicImageConfigInput,
+  type VisualUpdate,
+  type ComicQueueSelection,
 } from "./bindings";
 
 export type {
@@ -162,6 +164,8 @@ export type ComicPanel = CompleteComic<import("./bindings").ComicPanel>;
 export type ComicBubble = CompleteComic<import("./bindings").ComicBubble>;
 export type ComicRect = CompleteComic<import("./bindings").ComicRect>;
 
+export type { VisualState as ComicVisualState, VisualUpdate as ComicVisualUpdate } from "./bindings";
+
 export const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -193,7 +197,21 @@ const browserModel: ModelConfig = {
   hasApiKey: false,
 };
 
+export type { ComicQueueItem } from "./bindings";
+
 export const ipc = {
+  comicQueueItems: (episodeId: string) =>
+    guarded(async () => unwrap(await commands.comicQueueItems(episodeId))),
+  comicQueueSelected: (episodeId: string, selections: ComicQueueSelection[]) =>
+    guarded(async () => unwrap(await commands.comicQueueSelected(episodeId, selections))),
+
+  comicVisualState: (episodeId: string) =>
+    guarded(async () => unwrap(await commands.comicVisualState(episodeId))),
+  comicVisualUpdate: (episodeId: string, update: VisualUpdate) =>
+    guarded(async () => unwrap(await commands.comicVisualUpdate(episodeId, update))),
+  comicVisualReference: (episodeId: string, castId: string) =>
+    guarded(async () => unwrap(await commands.comicVisualReference(episodeId, castId))),
+
   comicEpisodes: () => guarded(async () => unwrap(await commands.comicEpisodes()) as ComicEpisode[]),
   comicProjectSources: () => guarded(async () => unwrap(await commands.comicProjectSources())),
   comicSave: (input: ComicEpisode) => guarded(async () => unwrap(await commands.comicEpisodeSave(input)) as ComicEpisode),

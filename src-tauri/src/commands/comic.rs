@@ -75,7 +75,7 @@ pub fn comic_render_start(
     episode_id: String,
     panel_id: String,
 ) -> IpcResult<String> {
-    enqueue(app, state.inner(), episode_id, panel_id)
+    enqueue(app, state.inner(), episode_id, panel_id, None)
 }
 
 fn enqueue(
@@ -83,6 +83,7 @@ fn enqueue(
     state: &AppState,
     episode_id: String,
     panel_id: String,
+    expected_input: Option<&str>,
 ) -> IpcResult<String> {
     let config = state.image_store.load();
     comic::image_url(&config.base_url).map_err(|e| e.to_string())?;
@@ -94,12 +95,25 @@ fn enqueue(
         .map_err(|_| "取消状态锁已损坏".to_string())?;
     let (root, pid, rid, drawing) = state
         .with_project(|p| {
+            if let Some(expected) = expected_input {
+                let doc = comic::get(&p.conn, &p.summary.id, &episode_id)?;
+                let panel = comic::panel(&doc, &panel_id)?;
+                let jobs = comic::renders(&p.conn, &p.summary.id, &episode_id)?;
+                let item =
+                    comic::queue_item(&p.conn, &p.summary.id, &doc, panel, &jobs, &config.model)?;
+                if !item.is_some_and(|item| item.status == "ready" && item.input_hash == expected) {
+                    return Err(crate::error::AppError::Message(
+                        "分格输入或就绪状态已变化，请重新检查".into(),
+                    ));
+                }
+            }
             let (rid, drawing) = comic::start_render(
                 &p.conn,
                 &p.summary.id,
                 &episode_id,
                 &panel_id,
                 &config.model,
+                Some(&p.root),
             )?;
             Ok((p.root.clone(), p.summary.id.clone(), rid, drawing))
         })
@@ -165,32 +179,78 @@ pub fn comic_render_page(
                 .find(|page| page.id == page_id)
                 .ok_or_else(|| crate::error::AppError::Message("找不到页面".into()))?;
             let jobs = comic::renders(&p.conn, &p.summary.id, &episode_id)?;
-            let panels: Vec<_> = page
+            let model = state.image_store.load().model;
+            let mut ids = Vec::new();
+            for panel in page
                 .panels
                 .iter()
-                .filter(|panel| {
-                    panel.selected_render_id.is_none()
-                        && !jobs.iter().any(|job| {
-                            job.panel_id == panel.id
-                                && (job.status == "queued"
-                                    || job.status == "running"
-                                    || (job.status == "ready"
-                                        && job.review_status.as_deref() != Some("rejected")
-                                        && job.input_hash == comic::panel_hash(&doc, panel)))
-                        })
-                })
-                .collect();
-            if panels.iter().any(|p| p.description.trim().is_empty()) {
-                return Err(crate::error::AppError::Message(
-                    "请先填写本页缺图分格的画面描述".into(),
-                ));
+                .filter(|panel| panel.selected_render_id.is_none())
+            {
+                if let Some(item) =
+                    comic::queue_item(&p.conn, &p.summary.id, &doc, panel, &jobs, &model)?
+                {
+                    if item.status == "ready" {
+                        ids.push(ComicQueueSelection {
+                            panel_id: item.panel_id,
+                            input_hash: item.input_hash,
+                        });
+                    }
+                }
             }
-            Ok(panels.iter().map(|p| p.id.clone()).collect::<Vec<_>>())
+            Ok(ids)
         })
         .map_err(|e| e.to_string())?;
+    queue_selected(app, state.inner(), episode_id, ids)
+}
+
+#[derive(serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ComicQueueSelection {
+    panel_id: String,
+    input_hash: String,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn comic_queue_items(
+    state: State<'_, AppState>,
+    episode_id: String,
+) -> IpcResult<Vec<comic::ComicQueueItem>> {
+    let model = state.image_store.load().model;
+    state
+        .with_project(|p| {
+            let doc = comic::get(&p.conn, &p.summary.id, &episode_id)?;
+            comic::queue_items(&p.conn, &p.summary.id, &doc, &model)
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn comic_queue_selected(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    episode_id: String,
+    selections: Vec<ComicQueueSelection>,
+) -> IpcResult<Vec<String>> {
+    queue_selected(app, state.inner(), episode_id, selections)
+}
+
+fn queue_selected(
+    app: tauri::AppHandle,
+    state: &AppState,
+    episode_id: String,
+    selections: Vec<ComicQueueSelection>,
+) -> IpcResult<Vec<String>> {
     let mut jobs = Vec::new();
-    for panel_id in ids {
-        match enqueue(app.clone(), state.inner(), episode_id.clone(), panel_id) {
+    for selection in selections {
+        match enqueue(
+            app.clone(),
+            state,
+            episode_id.clone(),
+            selection.panel_id,
+            Some(&selection.input_hash),
+        ) {
             Ok(id) => jobs.push(id),
             Err(error) => return Err(format!("已排队 {} 格，其余未开始：{error}", jobs.len())),
         }
@@ -308,6 +368,7 @@ pub fn comic_art_import(
                 &episode_id,
                 &panel_id,
                 "author-import",
+                None,
             )?;
             comic::begin_render(&p.conn, &rid)?;
             if let Err(error) = comic::finish_render(&p.conn, &p.root, &p.summary.id, &rid, &raw) {
@@ -335,11 +396,19 @@ pub async fn comic_storyboard_generate(
         return Err("每批生成 1–12 页，可分批追加，不限制整话总页数".into());
     }
     let client = super::seed::require_client(&state).map_err(|e| e.to_string())?;
-    let (root, pid, mut doc, context) = state
+    let (root, pid, mut doc, context, storyboard) = state
         .with_project(|p| {
             let doc = comic::get(&p.conn, &p.summary.id, &episode_id)?;
             let context = crate::comic_sources::storyboard_context(&p.conn, &p.summary.id, &doc)?;
-            Ok((p.root.clone(), p.summary.id.clone(), doc, context))
+            let storyboard =
+                crate::comic_visual::storyboard_document(&p.conn, &p.summary.id, &doc)?;
+            Ok((
+                p.root.clone(),
+                p.summary.id.clone(),
+                doc,
+                context,
+                storyboard,
+            ))
         })
         .map_err(|e| e.to_string())?;
     let example = serde_json::json!({"pages":[{"title":"开场","hook":"翻页悬念","panels":[{"purpose":"建立悬念","shot":"wide","description":"具体画面、动作与表情","castIds":[],"rect":{"x":0.04,"y":0.04,"width":0.92,"height":0.42},"bubbles":[{"kind":"speech","speaker":"","text":"简短对白","rect":{"x":0.1,"y":0.1,"width":0.25,"height":0.1},"fontSize":26,"vertical":false,"tailX":0.3,"tailY":0.3}]}]}]});
@@ -359,7 +428,7 @@ pub async fn comic_storyboard_generate(
         )),
         crate::llm::ChatTurn::user(format!(
             "当前这一话（已有页面保留）：{}\n本话关联项目资料：{context}\n本批要求：{instruction}",
-            serde_json::to_string(&doc).map_err(|e| e.to_string())?,
+            serde_json::to_string(&storyboard).map_err(|e| e.to_string())?,
         )),
     ];
     let raw = client
@@ -386,4 +455,51 @@ pub async fn comic_storyboard_generate(
     comic::normalize(&mut doc);
     let conn = crate::db::open(&root.join("narrative.sqlite")).map_err(|e| e.to_string())?;
     comic::propose_storyboard(&conn, &pid, &doc).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn comic_visual_state(
+    state: State<'_, AppState>,
+    episode_id: String,
+) -> IpcResult<crate::comic_visual::VisualState> {
+    let model = state.image_store.load().model;
+    state
+        .with_project(|p| {
+            let doc = comic::get(&p.conn, &p.summary.id, &episode_id)?;
+            crate::comic_visual::state(&p.conn, &p.summary.id, &doc, &model)
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn comic_visual_update(
+    state: State<'_, AppState>,
+    episode_id: String,
+    update: crate::comic_visual::VisualUpdate,
+) -> IpcResult<crate::comic_visual::VisualState> {
+    let model = state.image_store.load().model;
+    state
+        .with_project(|p| {
+            let doc = comic::get(&p.conn, &p.summary.id, &episode_id)?;
+            crate::comic_visual::update(&p.conn, &p.root, &p.summary.id, &doc, &model, update)?;
+            crate::comic_visual::state(&p.conn, &p.summary.id, &doc, &model)
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn comic_visual_reference(
+    state: State<'_, AppState>,
+    episode_id: String,
+    cast_id: String,
+) -> IpcResult<String> {
+    state
+        .with_project(|p| {
+            let doc = comic::get(&p.conn, &p.summary.id, &episode_id)?;
+            crate::comic_visual::reference_data(&p.conn, &p.root, &p.summary.id, &doc, &cast_id)
+        })
+        .map_err(|error| error.to_string())
 }

@@ -39,6 +39,12 @@ async function mockComic(page: Page, hasProject = true) {
       updatedAt: "2026-11-13T08:00:00Z",
     };
     const jobs: any[] = [];
+    const visual = {
+      referenceMode: false,
+      profiles: [] as { castId: string; appearance: string; referenceHash: string | null }[],
+      panelLooks: [] as { panelId: string; castId: string; appearance: string }[],
+      approvedTrials: [] as string[],
+    };
     let config = {
       baseUrl: "https://images.example/v1",
       model: "qwen-image-3.0-pro",
@@ -78,6 +84,8 @@ async function mockComic(page: Page, hasProject = true) {
       failEmbeddingSave: false,
       savedEpisode: null as any,
       storyboardRequest: null as any,
+      queueItems: [] as any[],
+      queuedSelections: [] as any[],
     };
     (window as any).__comicState = state;
     const canvas = window.document.createElement("canvas");
@@ -250,6 +258,40 @@ async function mockComic(page: Page, hasProject = true) {
             return {};
           case "comic_renders":
             return clone(jobs);
+          case "comic_queue_items":
+            return clone(state.queueItems);
+          case "comic_queue_selected":
+            state.queuedSelections = clone(args.selections);
+            for (const selection of args.selections) {
+              const item = state.queueItems.find((item) => item.panelId === selection.panelId);
+              item.status = "running";
+            }
+            return args.selections.map((selection: any) => selection.panelId);
+          case "comic_visual_state":
+            return clone(visual);
+          case "comic_visual_update": {
+            const update = args.update;
+            switch (update.kind) {
+              case "mode":
+                visual.referenceMode = update.enabled;
+                break;
+              case "profile":
+                visual.profiles.push({ castId: update.castId, appearance: update.appearance, referenceHash: null });
+                break;
+              case "useSelectedReference": {
+                const profile = visual.profiles.find((item) => item.castId === update.castId);
+                if (profile) profile.referenceHash = "reference-hash";
+                break;
+              }
+              case "panelLook":
+                visual.panelLooks.push({ panelId: update.panelId, castId: update.castId, appearance: update.appearance });
+                break;
+              case "approveTrial":
+                visual.approvedTrials.push("lin");
+                break;
+            }
+            return clone(visual);
+          }
           case "comic_checks":
             return document.pages.flatMap((p: any) =>
               p.panels
@@ -434,6 +476,28 @@ test("comic artwork stays a candidate until the author selects it, then exports"
   });
 });
 
+test("confirms a visual profile, promotes selected art, and approves the reference trial", async ({ page }) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "选择第 1 格" }).click();
+  await page.getByRole("button", { name: "绘制这一格" }).click();
+  await page.getByRole("button", { name: "确认选用" }).click();
+  await page.getByRole("button", { name: "角色", exact: true }).click();
+  await page.getByRole("button", { name: "确认角色外貌" }).click();
+  await page.getByRole("button", { name: "将当前选稿设为参考图" }).click();
+  await page.getByRole("checkbox", { name: "为当前分支启用参考图" }).check();
+  await expect(page.getByText(/本话待确认试画/)).toBeVisible();
+
+  await page.getByRole("button", { name: "分镜", exact: true }).click();
+  await page.getByLabel("林澈的本格造型").fill("红围巾，右袖撕裂");
+  await page.getByRole("button", { name: "保存本格造型" }).click();
+  await expect(page.getByLabel("林澈的本格造型")).toHaveValue("红围巾，右袖撕裂");
+  await page.getByRole("button", { name: "绘制这一格" }).click();
+  await page.getByRole("button", { name: "确认选用" }).click();
+  await page.getByRole("button", { name: "确认所选画面的试画" }).click();
+  await page.getByRole("button", { name: "角色", exact: true }).click();
+  await expect(page.getByText(/本话试画已确认/)).toBeVisible();
+});
+
 test("comic lettering, layout history, saving and unsaved navigation", async ({
   page,
 }) => {
@@ -506,6 +570,33 @@ test("comic page batch shows queued jobs and permits cancellation", async ({
   await page.getByRole("button", { name: "取消", exact: true }).click();
   await expect(page.getByText("已取消", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "绘制这一格" })).toBeEnabled();
+});
+
+test("queues a ready redraw and opens a blocked panel's trial", async ({ page }) => {
+  await mockComic(page);
+  await page.evaluate(() => {
+    (window as any).__comicState.queueItems = [
+      { pageId: "page1", panelId: "panel1", location: "第 1 页 · 第 1 格",
+        reason: "林澈的造型或参考图已变更", status: "ready", inputHash: "redraw-hash", trials: [] },
+      { pageId: "page1", panelId: "panel2", location: "第 1 页 · 第 2 格",
+        reason: "尚未选用画面", status: "trial", inputHash: "trial-hash",
+        trials: [{ pageId: "page1", panelId: "panel2", label: "林澈、安夏同框试画" }] },
+    ];
+  });
+  await page.getByRole("button", { name: /^检查/ }).click();
+  await page.getByRole("button", { name: "重新检查" }).click();
+  const queue = page.getByRole("region", { name: "绘制与重绘清单" });
+  await expect(queue.getByText("林澈的造型或参考图已变更")).toBeVisible();
+  await expect(queue.getByRole("checkbox")).toHaveCount(1);
+  await queue.getByRole("button", { name: "勾选全部就绪分格" }).click();
+  await queue.getByRole("button", { name: "确认入队（1 格）" }).click();
+  await expect(queue.getByText("已入队")).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__comicState.queuedSelections)).toEqual([
+    { panelId: "panel1", inputHash: "redraw-hash" },
+  ]);
+  await queue.getByRole("button", { name: "林澈、安夏同框试画" }).click();
+  await expect(page.getByRole("button", { name: "绘制这一格" })).toBeVisible();
+  await expect(page.getByLabel("画面描述")).toBeVisible();
 });
 
 test("an outline, project character and prop are saved with a comic storyboard request", async ({ page }) => {

@@ -450,6 +450,8 @@ fn panel_aspect_ratio(panel: &ComicPanel) -> f64 {
 pub struct PanelDrawing {
     prompt: String,
     ratio: f64,
+    reference_root: Option<PathBuf>,
+    references: Vec<(String, String)>,
 }
 
 pub fn renders(conn: &Connection, pid: &str, eid: &str) -> AppResult<Vec<ComicRender>> {
@@ -474,6 +476,141 @@ pub fn renders(conn: &Connection, pid: &str, eid: &str) -> AppResult<Vec<ComicRe
     Ok(rows)
 }
 
+#[derive(serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ComicQueueItem {
+    pub page_id: String,
+    pub panel_id: String,
+    pub location: String,
+    pub reason: String,
+    pub status: String,
+    pub input_hash: String,
+    pub trials: Vec<crate::comic_visual::ComicTrialTask>,
+}
+
+pub(crate) fn queue_items(
+    conn: &Connection,
+    pid: &str,
+    doc: &ComicEpisode,
+    model: &str,
+) -> AppResult<Vec<ComicQueueItem>> {
+    let jobs = renders(conn, pid, &doc.id)?;
+    let mut items = Vec::new();
+    for (page_index, page) in doc.pages.iter().enumerate() {
+        for (panel_index, panel) in page.panels.iter().enumerate() {
+            if let Some(mut item) = queue_item(conn, pid, doc, panel, &jobs, model)? {
+                item.page_id.clone_from(&page.id);
+                item.location = format!("第 {} 页 · 第 {} 格", page_index + 1, panel_index + 1);
+                items.push(item);
+            }
+        }
+    }
+    Ok(items)
+}
+
+pub(crate) fn queue_item(
+    conn: &Connection,
+    pid: &str,
+    doc: &ComicEpisode,
+    panel: &ComicPanel,
+    jobs: &[ComicRender],
+    model: &str,
+) -> AppResult<Option<ComicQueueItem>> {
+    let inputs = crate::comic_visual::inputs(conn, pid, doc, panel)?;
+    let hash = crate::comic_visual::input_hash(doc, panel, &inputs)?;
+    let panel_jobs = jobs.iter().filter(|job| job.panel_id == panel.id);
+    let selected = panel_jobs
+        .clone()
+        .find(|job| Some(&job.id) == panel.selected_render_id.as_ref());
+    if selected.is_some_and(|job| job.status == "ready" && job.input_hash == hash) {
+        return Ok(None);
+    }
+    let reason = if let Some(selected) = selected {
+        let previous: Option<String> = conn.query_row(
+            "SELECT visual_inputs FROM comic_render WHERE id=?1",
+            [&selected.id],
+            |row| row.get(0),
+        )?;
+        let current = serde_json::to_value(&inputs)?;
+        let previous =
+            previous.and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let mut changes = Vec::new();
+        if let Some((before, after)) = previous
+            .as_ref()
+            .and_then(|value| value["cast"].as_array())
+            .zip(current.as_array())
+        {
+            for entry in after {
+                let name = entry["name"].as_str().unwrap_or("角色");
+                if let Some(old) = before.iter().find(|old| old["cast_id"] == entry["cast_id"]) {
+                    let fields = [
+                        ("name", "姓名"),
+                        ("appearance", "外貌"),
+                        ("outfit", "本话服装"),
+                        ("panel_look", "本格造型"),
+                        ("reference_hash", "参考图"),
+                    ];
+                    let changed = fields
+                        .iter()
+                        .filter(|(field, _)| old[*field] != entry[*field])
+                        .map(|(_, label)| *label)
+                        .collect::<Vec<_>>();
+                    if !changed.is_empty() {
+                        changes.push(format!("{name}的{}已变更", changed.join("、")));
+                    }
+                } else {
+                    changes.push(format!("{name}新增出场"));
+                }
+            }
+            for entry in before {
+                if !after.iter().any(|new| new["cast_id"] == entry["cast_id"]) {
+                    changes.push(format!(
+                        "{}已移出本格",
+                        entry["name"].as_str().unwrap_or("角色")
+                    ));
+                }
+            }
+        }
+        if changes.is_empty() {
+            "已有选稿 · 分镜或绘制设定已变更".into()
+        } else {
+            format!("已有选稿 · {}", changes.join("；"))
+        }
+    } else if panel.selected_render_id.is_some() {
+        "已选画面不可用".into()
+    } else {
+        "尚未选用画面".into()
+    };
+    let trials = crate::comic_visual::missing_trials(conn, doc, panel, &inputs, model)?;
+    let status = if panel_jobs
+        .clone()
+        .any(|job| matches!(job.status.as_str(), "queued" | "running"))
+    {
+        "running"
+    } else if panel_jobs.clone().any(|job| {
+        job.status == "ready"
+            && job.input_hash == hash
+            && job.review_status.as_deref() != Some("rejected")
+    }) {
+        "review"
+    } else if panel.description.trim().is_empty() {
+        "description"
+    } else if !trials.is_empty() {
+        "trial"
+    } else {
+        "ready"
+    };
+    Ok(Some(ComicQueueItem {
+        page_id: String::new(),
+        panel_id: panel.id.clone(),
+        location: String::new(),
+        reason,
+        status: status.into(),
+        input_hash: crate::hash_text(&serde_json::to_string(&(hash, model))?),
+        trials,
+    }))
+}
+
 pub fn recover_jobs(conn: &Connection, pid: &str, active: &[String]) -> AppResult<()> {
     let mut stmt = conn.prepare(
         "SELECT id FROM comic_render WHERE project_id=?1 AND status IN ('queued','running')",
@@ -495,6 +632,7 @@ pub fn start_render(
     eid: &str,
     panel_id: &str,
     model: &str,
+    reference_root: Option<&Path>,
 ) -> AppResult<(String, PanelDrawing)> {
     let doc = get(conn, pid, eid)?;
     let panel = panel(&doc, panel_id)?;
@@ -505,14 +643,50 @@ pub fn start_render(
     if running {
         return Err(fail("这一格正在生成，请等待或取消当前任务"));
     }
+    let inputs = crate::comic_visual::inputs(conn, pid, &doc, panel)?;
+    let hash = crate::comic_visual::input_hash(&doc, panel, &inputs)?;
+    let mut effective = doc.clone();
+    for input in &inputs {
+        if let Some(cast) = effective
+            .cast
+            .iter_mut()
+            .find(|cast| cast.id == input.cast_id)
+        {
+            cast.appearance.clone_from(&input.appearance);
+            if !input.panel_look.is_empty() {
+                cast.outfit.push_str(&format!(
+                    "; panel-specific costume/state (overrides any conflicting outfit): {}",
+                    input.panel_look
+                ));
+            }
+        }
+    }
+    let mut prompt = panel_prompt(&effective, panel);
+    let mut references = Vec::new();
+    if reference_root.is_some() {
+        for input in &inputs {
+            if let (Some(path), Some(hash)) = (&input.reference_path, &input.reference_hash) {
+                if references.len() == 16 {
+                    return Err(fail("每格最多支持 16 张角色参考图"));
+                }
+                references.push((path.clone(), hash.clone()));
+                prompt.push_str(&format!("\nReference image {} depicts {}. Preserve this character's identity and distinguishing features; follow the requested costume, scene, pose and panel composition.", references.len(), input.name));
+            }
+        }
+    }
     let rid = id();
-    let prompt = panel_prompt(&doc, panel);
-    conn.execute("INSERT INTO comic_render(id,project_id,episode_id,panel_id,status,input_hash,prompt,model,created_at) VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)", params![rid,pid,eid,panel_id,panel_hash(&doc,panel),prompt,model,crate::now()])?;
+    conn.execute(
+        "INSERT INTO comic_render(id,project_id,episode_id,panel_id,status,input_hash,prompt,model,created_at,visual_inputs)
+         VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8,?9)",
+        params![rid, pid, eid, panel_id, hash, prompt, model, crate::now(), serde_json::to_string(&json!({"cast": inputs, "references": references}))?],
+    )?;
     Ok((
         rid,
         PanelDrawing {
             prompt,
             ratio: panel_aspect_ratio(panel),
+            reference_root: reference_root.map(Path::to_path_buf),
+            references,
         },
     ))
 }
@@ -540,13 +714,11 @@ pub fn asset_path(root: &Path, relative: &str) -> AppResult<PathBuf> {
     Ok(resolved)
 }
 
-pub fn finish_render(
-    conn: &Connection,
+pub(super) fn store_image(
     root: &Path,
-    pid: &str,
-    rid: &str,
     raw: &[u8],
-) -> AppResult<()> {
+    max_edge: Option<u32>,
+) -> AppResult<(String, String, u32, u32)> {
     if raw.len() > MAX_IMAGE_BYTES {
         return Err(fail("图片超过 32 MB"));
     }
@@ -560,6 +732,10 @@ pub fn finish_render(
     let image = reader
         .decode()
         .map_err(|_| fail("图片解码失败或尺寸超过 4096 像素"))?;
+    let image = match max_edge {
+        Some(edge) if image.width().max(image.height()) > edge => image.thumbnail(edge, edge),
+        _ => image,
+    };
     let directory = root.join("assets/comic");
     std::fs::create_dir_all(&directory)?;
     if !directory.canonicalize()?.starts_with(root.canonicalize()?) {
@@ -574,6 +750,17 @@ pub fn finish_render(
     std::fs::rename(tmp, &target)?;
     let relative = format!("assets/comic/{filename}");
     let hash = crate::hash_text(&STANDARD.encode(std::fs::read(&target)?));
+    Ok((relative, hash, image.width(), image.height()))
+}
+
+pub fn finish_render(
+    conn: &Connection,
+    root: &Path,
+    pid: &str,
+    rid: &str,
+    raw: &[u8],
+) -> AppResult<()> {
+    let (relative, hash, width, height) = store_image(root, raw, None)?;
     let tx = conn.unchecked_transaction()?;
     let (eid, panel_id, status): (String, String, String) = tx.query_row(
         "SELECT episode_id,panel_id,status FROM comic_render WHERE id=?1 AND project_id=?2",
@@ -581,7 +768,7 @@ pub fn finish_render(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     if status != "running" {
-        let _ = std::fs::remove_file(target);
+        let _ = std::fs::remove_file(root.join(&relative));
         return Ok(());
     }
     let candidate = crate::candidates::insert(
@@ -593,7 +780,7 @@ pub fn finish_render(
         None,
         0.8,
     )?;
-    tx.execute("UPDATE comic_render SET status='ready',asset_path=?2,asset_hash=?3,candidate_id=?4,finished_at=?5,pixel_width=?6,pixel_height=?7 WHERE id=?1", params![rid,relative,hash,candidate.id,crate::now(),image.width(),image.height()])?;
+    tx.execute("UPDATE comic_render SET status='ready',asset_path=?2,asset_hash=?3,candidate_id=?4,finished_at=?5,pixel_width=?6,pixel_height=?7 WHERE id=?1", params![rid,relative,hash,candidate.id,crate::now(),width,height])?;
     tx.commit()?;
     Ok(())
 }
@@ -601,7 +788,9 @@ pub fn finish_render(
 pub fn select_art(conn: &Connection, pid: &str, rid: &str) -> AppResult<String> {
     let (eid,panel_id,hash,status): (String,String,String,String) = conn.query_row("SELECT episode_id,panel_id,input_hash,status FROM comic_render WHERE id=?1 AND project_id=?2",params![rid,pid],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let mut doc = get(conn, pid, &eid)?;
-    if status != "ready" || panel_hash(&doc, panel(&doc, &panel_id)?) != hash {
+    let current_panel = panel(&doc, &panel_id)?;
+    let inputs = crate::comic_visual::inputs(conn, pid, &doc, current_panel)?;
+    if status != "ready" || crate::comic_visual::input_hash(&doc, current_panel, &inputs)? != hash {
         return Err(fail("画面尚未完成或分镜/角色设定已变化，请重新生成"));
     }
     let previous = doc.revision;
@@ -682,16 +871,39 @@ pub async fn generate_image(
         .build()
         .map_err(|_| fail("初始化生图客户端失败"))?;
     let url = image_url(&config.base_url)?;
+    let using_references = !drawing.references.is_empty();
+    let url = if using_references {
+        format!("{}/edits", url.trim_end_matches("/generations"))
+    } else {
+        url
+    };
+    let mut reference_payload = Vec::new();
+    if let Some(root) = &drawing.reference_root {
+        let mut total_size = 0;
+        for (path, hash) in &drawing.references {
+            let url = crate::comic_visual::read_reference(root, path, hash)?;
+            total_size += url.len();
+            if total_size > MAX_IMAGE_BYTES {
+                return Err(fail("本格参考图合计超过 32 MB"));
+            }
+            reference_payload.push(json!({"image_url": url}));
+        }
+    }
     let request = async {
         let sizes = image_request_sizes(config, drawing.ratio);
         let mut sizes = sizes.iter();
         let mut size = sizes.next().expect("at least one request size");
         let mut retries = 0u64;
         loop {
+            let mut payload =
+                json!({"model":config.model,"prompt":drawing.prompt,"n":1,"size":size});
+            if using_references {
+                payload["images"] = json!(reference_payload);
+            }
             let result = client
                 .post(&url)
                 .bearer_auth(key)
-                .json(&json!({"model":config.model,"prompt":drawing.prompt,"n":1,"size":size}))
+                .json(&payload)
                 .send()
                 .await;
             let response = match result {
@@ -722,6 +934,9 @@ pub async fn generate_image(
                     return Err(fail(format!(
                         "生图服务不支持请求的尺寸 {size}，请在生图设置中填写服务支持的尺寸"
                     )));
+                }
+                if using_references {
+                    return Err(fail(format!("参考图接口返回 HTTP {}，请检查模型是否支持 JSON /images/edits，或在角色面板切换为文字档案模式", status.as_u16())));
                 }
                 return Err(fail(format!(
                     "生图接口返回 HTTP {}，请检查模型名、额度和密钥",
@@ -847,7 +1062,9 @@ pub fn checks(conn: &Connection, pid: &str, doc: &ComicEpisode) -> AppResult<Vec
             }
             if let Some(rid) = &panel.selected_render_id {
                 let hash: Option<String> = conn.query_row("SELECT input_hash FROM comic_render WHERE id=?1 AND project_id=?2 AND episode_id=?3 AND panel_id=?4 AND status='ready'",params![rid,pid,doc.id,panel.id],|r| r.get(0)).optional()?;
-                if hash.as_deref() != Some(panel_hash(doc, panel).as_str()) {
+                let inputs = crate::comic_visual::inputs(conn, pid, doc, panel)?;
+                let current_hash = crate::comic_visual::input_hash(doc, panel, &inputs)?;
+                if hash.as_deref() != Some(current_hash.as_str()) {
                     add(
                         "error",
                         page,
@@ -1351,7 +1568,7 @@ mod tests {
         let pid = loaded.summary.id.clone();
         let doc = save(&loaded.conn, &pid, &document()).unwrap();
         let panel_id = doc.pages[0].panels[0].id.clone();
-        let (rid, _) = start_render(&loaded.conn, &pid, &doc.id, &panel_id, "test").unwrap();
+        let (rid, _) = start_render(&loaded.conn, &pid, &doc.id, &panel_id, "test", None).unwrap();
         assert!(begin_render(&loaded.conn, &rid).unwrap());
         assert!(!begin_render(&loaded.conn, &rid).unwrap());
         let mut bytes = std::io::Cursor::new(Vec::new());
@@ -1394,6 +1611,184 @@ mod tests {
     }
 
     #[test]
+    fn reference_trials_and_cross_episode_profiles_target_only_affected_panels() {
+        use crate::comic_visual::{self as visual, VisualUpdate};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let loaded = crate::project::create(&CreateProjectInput {
+            name: "连载".into(),
+            root_path: root.to_string_lossy().into_owned(),
+            mode: "idea".into(),
+            writing_language: None,
+        })
+        .unwrap();
+        let conn = &loaded.conn;
+        let pid = &loaded.summary.id;
+        let mut first = document();
+        first.cast = vec![
+            ComicCast {
+                id: "lin".into(),
+                name: "林澈".into(),
+                appearance: "短发".into(),
+                outfit: "制服".into(),
+                source_character_id: Some("project-lin".into()),
+            },
+            ComicCast {
+                id: "an".into(),
+                name: "安夏".into(),
+                appearance: "长发".into(),
+                outfit: "围巾".into(),
+                source_character_id: Some("project-an".into()),
+            },
+        ];
+        first.pages[0].panels[0].cast_ids = vec!["lin".into()];
+        first.pages[0].panels[0].rect.height = 0.4;
+        let mut group = first.pages[0].panels[0].clone();
+        group.id = id();
+        group.rect.y = 0.5;
+        group.shot = "close-up".into();
+        group.cast_ids.push("an".into());
+        first.pages[0].panels.push(group);
+        let first = save(conn, pid, &first).unwrap();
+        let mut second = document();
+        second.cast = first.cast.clone();
+        second.cast[0].id = "lin-2".into();
+        second.cast[0].outfit = "便服".into();
+        second.pages[0].panels[0].cast_ids = vec!["lin-2".into()];
+        let second = save(conn, pid, &second).unwrap();
+
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(32, 32)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let reference = temp.path().join("reference.png");
+        std::fs::write(&reference, bytes.get_ref()).unwrap();
+        for change in [
+            VisualUpdate::Profile {
+                cast_id: "lin".into(),
+                appearance: "短发、左眉浅疤".into(),
+            },
+            VisualUpdate::ImportReference {
+                cast_id: "lin".into(),
+                path: reference.to_string_lossy().into(),
+            },
+            VisualUpdate::Mode { enabled: true },
+        ] {
+            visual::update(conn, &root, pid, &first, "model", change).unwrap();
+        }
+        let solo = &first.pages[0].panels[0];
+        let group = &first.pages[0].panels[1];
+        let other = &second.pages[0].panels[0];
+        let other_inputs = visual::inputs(conn, pid, &second, other).unwrap();
+        assert_eq!(other_inputs[0].appearance, "短发、左眉浅疤");
+        assert_eq!(other_inputs[0].outfit, "便服");
+        assert!(other_inputs[0].reference_hash.is_some());
+
+        let draw_and_review = |panel: &ComicPanel| {
+            let (rid, drawing) =
+                start_render(conn, pid, &first.id, &panel.id, "model", Some(&root)).unwrap();
+            assert_eq!(drawing.references.len(), 1);
+            assert!(drawing.prompt.contains("Reference image 1 depicts 林澈"));
+            assert!(!drawing.prompt.contains("depicts 安夏"));
+            begin_render(conn, &rid).unwrap();
+            finish_render(conn, &root, pid, &rid, bytes.get_ref()).unwrap();
+            select_art(conn, pid, &rid).unwrap();
+            let saved = get(conn, pid, &first.id).unwrap();
+            visual::update(
+                conn,
+                &root,
+                pid,
+                &saved,
+                "model",
+                VisualUpdate::ApproveTrial {
+                    panel_id: panel.id.clone(),
+                },
+            )
+            .unwrap();
+        };
+
+        let solo_inputs = visual::inputs(conn, pid, &first, solo).unwrap();
+        let missing = || visual::missing_trials(conn, &first, solo, &solo_inputs, "model").unwrap();
+        assert_eq!(missing().len(), 2);
+        draw_and_review(solo);
+        assert_eq!(missing()[0].panel_id, group.id);
+        draw_and_review(group);
+        assert!(missing().is_empty());
+        assert!(
+            !visual::missing_trials(conn, &second, other, &other_inputs, "model")
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut pairing = first.clone();
+        pairing.cast.push(ComicCast {
+            id: "new-partner".into(),
+            name: "新搭档".into(),
+            appearance: "短发".into(),
+            outfit: String::new(),
+            source_character_id: None,
+        });
+        let new_group = &mut pairing.pages[0].panels[1];
+        new_group.cast_ids[1] = "new-partner".into();
+        let new_group = &pairing.pages[0].panels[1];
+        let group_inputs = visual::inputs(conn, pid, &pairing, new_group).unwrap();
+        let missing_group =
+            visual::missing_trials(conn, &pairing, new_group, &group_inputs, "model").unwrap();
+        assert_eq!(missing_group.len(), 1);
+        assert_eq!(missing_group[0].label, "林澈、新搭档同框试画");
+        assert_eq!(missing_group[0].panel_id, new_group.id);
+
+        let first = get(conn, pid, &first.id).unwrap();
+        assert!(checks(conn, pid, &first).unwrap().is_empty());
+        let solo = &first.pages[0].panels[0];
+        let selected = solo.selected_render_id.clone();
+        visual::update(
+            conn,
+            &root,
+            pid,
+            &first,
+            "model",
+            VisualUpdate::PanelLook {
+                panel_id: solo.id.clone(),
+                cast_id: "lin".into(),
+                appearance: "红色雨衣".into(),
+            },
+        )
+        .unwrap();
+        let affected = checks(conn, pid, &first).unwrap();
+        assert_eq!(affected.len(), 1);
+        assert_eq!(affected[0].panel_id, solo.id);
+        assert_eq!(
+            get(conn, pid, &first.id).unwrap().pages[0].panels[0].selected_render_id,
+            selected
+        );
+
+        let items = queue_items(conn, pid, &first, "model").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].panel_id, solo.id);
+        assert_eq!(items[0].status, "ready");
+        assert!(items[0].reason.contains("林澈的本格造型已变更"));
+        let other_items = queue_items(conn, pid, &second, "model").unwrap();
+        assert_eq!(other_items[0].status, "trial");
+        assert_eq!(other_items[0].trials[0].panel_id, other.id);
+
+        let first_id = first.id.clone();
+        let second_id = second.id.clone();
+        let pid = pid.clone();
+        drop(loaded);
+        let reopened = crate::project::open(&root).unwrap();
+        let first = get(&reopened.conn, &pid, &first_id).unwrap();
+        let second = get(&reopened.conn, &pid, &second_id).unwrap();
+        assert_eq!(checks(&reopened.conn, &pid, &first).unwrap().len(), 1);
+        assert_eq!(
+            visual::inputs(&reopened.conn, &pid, &second, &second.pages[0].panels[0]).unwrap()[0]
+                .appearance,
+            "短发、左眉浅疤"
+        );
+    }
+
+    #[test]
     fn storyboard_candidate_cannot_overwrite_newer_edits_or_cross_branch() {
         let temp = tempfile::tempdir().unwrap();
         let mut loaded = crate::project::create(&CreateProjectInput {
@@ -1426,7 +1821,7 @@ mod tests {
         let pid = &loaded.summary.id;
         let mut doc = save(&loaded.conn, pid, &document()).unwrap();
         let panel_id = doc.pages[0].panels[0].id.clone();
-        let (rid, _) = start_render(&loaded.conn, pid, &doc.id, &panel_id, "test").unwrap();
+        let (rid, _) = start_render(&loaded.conn, pid, &doc.id, &panel_id, "test", None).unwrap();
         recover_jobs(&loaded.conn, pid, &[format!("comic:{rid}")]).unwrap();
         assert_eq!(
             renders(&loaded.conn, pid, &doc.id).unwrap()[0].status,
@@ -1437,7 +1832,7 @@ mod tests {
             renders(&loaded.conn, pid, &doc.id).unwrap()[0].status,
             "interrupted"
         );
-        assert!(start_render(&loaded.conn, pid, &doc.id, &panel_id, "test").is_ok());
+        assert!(start_render(&loaded.conn, pid, &doc.id, &panel_id, "test", None).is_ok());
         assert!(crate::agent::next_actions(&loaded.conn, pid)
             .unwrap()
             .iter()
@@ -1513,6 +1908,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reference_images_are_sent_to_edit_endpoint_in_prompt_order() {
+        use std::io::{BufRead, Read, Write};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(32, 32)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let (first_path, first_hash, _, _) = store_image(root.path(), png.get_ref(), None).unwrap();
+        let first_url =
+            crate::comic_visual::read_reference(root.path(), &first_path, &first_hash).unwrap();
+        let mut second_png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(16, 16)
+            .write_to(&mut second_png, image::ImageFormat::Png)
+            .unwrap();
+        let (second_path, second_hash, _, _) =
+            store_image(root.path(), second_png.get_ref(), None).unwrap();
+        let second_url =
+            crate::comic_visual::read_reference(root.path(), &second_path, &second_hash).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/images/edits "));
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                value["images"],
+                json!([{"image_url": first_url}, {"image_url": second_url}])
+            );
+            assert_eq!(
+                value["prompt"],
+                "Reference image 1 is Lin. Reference image 2 is An."
+            );
+            let response = r#"{"data":[{"b64_json":"aW1hZ2U="}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        });
+        let config = ComicImageConfig {
+            base_url: format!("http://{address}/v1/images/generations"),
+            ..Default::default()
+        };
+        let bytes = generate_image(
+            &config,
+            "fixture-key",
+            &PanelDrawing {
+                prompt: "Reference image 1 is Lin. Reference image 2 is An.".into(),
+                ratio: 1.0,
+                reference_root: Some(root.path().to_path_buf()),
+                references: vec![(first_path, first_hash), (second_path, second_hash)],
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"image");
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn compatible_image_api_uses_panel_size_and_falls_back_on_size_rejection() {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1569,6 +2047,8 @@ mod tests {
             "test-placeholder-key",
             &PanelDrawing {
                 prompt: panel_prompt(&doc, panel),
+                reference_root: None,
+                references: vec![],
                 ratio: panel_aspect_ratio(panel),
             },
             Arc::new(AtomicBool::new(false)),
