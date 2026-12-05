@@ -95,7 +95,7 @@ const blank = (): ComicEpisode => ({
   style: "黑白漫画，清晰墨线、网点，高对比，电影感分镜",
   readingDirection: "rtl",
   cast: [],
-  pages: [newPage(1)],
+  pages: [],
   revision: 0,
   updatedAt: "",
 });
@@ -1658,7 +1658,6 @@ export function ComicPage() {
                   if (!chapter) throw new Error("所选章纲已不可用");
                   next.outlineId = chapter.id;
                   next.script = chapter.script;
-                  next.pages = [];
                 }
                 const value = await ipc.comicSave(next);
                 await refresh(value.id);
@@ -1693,7 +1692,7 @@ export function ComicPage() {
           <Button
             tone="primary"
             icon={<Wand2 size={14} />}
-            disabled={!!busy || !doc || pageCount < 1 || pageCount > 12}
+            disabled={!!busy || !doc || !Number.isInteger(pageCount) || pageCount < 1 || pageCount > 12}
             onClick={() =>
               void run("storyboard", async () => {
                 const value = await ensureSaved();
@@ -1703,7 +1702,7 @@ export function ComicPage() {
                 await refresh(value.id);
                 setTab("episode");
                 await useAppStore.getState().refreshProject();
-                notify("分镜候选已生成");
+                notify(`已生成 ${pageCount} 页分镜候选`);
               })
             }
           >
@@ -1712,6 +1711,9 @@ export function ComicPage() {
         }
       >
         <div className="comic-settings-fields">
+          <div className="comic-action-row">
+            <Button size="sm" onClick={() => setPageCount(10)}>追加 10 页</Button>
+          </div>
           <Field label="本批追加页数">
             <Input
               aria-label="本批追加页数"
@@ -1722,6 +1724,9 @@ export function ComicPage() {
               onChange={(e) => setPageCount(Number(e.target.value))}
             />
           </Field>
+          {pageCount > 4 && (
+            <p className="comic-muted">先规划整批的剧情节拍，再分段续写。全部完成后提交一份分镜候选。</p>
+          )}
           <Field label="本批要求">
             <Textarea
               aria-label="本批要求"

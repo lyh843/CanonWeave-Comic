@@ -615,6 +615,8 @@ test("an outline, project character and prop are saved with a comic storyboard r
   await page.getByLabel("林澈的外貌").fill("左眉浅疤，黑短发");
   await page.getByRole("button", { name: "脚本", exact: true }).click();
   await page.getByRole("button", { name: "生成分页分镜", exact: true }).click();
+  await page.getByRole("button", { name: "追加 10 页" }).click();
+  await expect(page.getByLabel("本批追加页数")).toHaveValue("10");
   await page.getByLabel("本批写到话末（使用章末钩子）").uncheck();
   await page.getByRole("button", { name: "生成候选", exact: true }).click();
   await expect.poll(() => page.evaluate(() => {
@@ -624,7 +626,7 @@ test("an outline, project character and prop are saved with a comic storyboard r
     outlineId: "chapter-1",
     cast: [{ name: "林澈", sourceCharacterId: "project-lin", appearance: "左眉浅疤，黑短发" }],
     references: [{ kind: "knowledge", id: "ticket" }],
-    storyboardRequest: { episodeId: "new", finishEpisode: false },
+    storyboardRequest: { episodeId: "new", pageCount: 10, finishEpisode: false },
   });
 });
 
