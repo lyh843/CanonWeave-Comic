@@ -1,6 +1,7 @@
 mod commands;
 mod comic;
 mod comic_sources;
+mod comic_storyboard;
 mod comic_visual;
 mod agent;
 mod candidates;

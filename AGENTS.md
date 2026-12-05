@@ -28,6 +28,9 @@
 
 ## 当前高频入口
 
+- 漫画工坊与绘制清单：`src/features/comic/ComicPage.tsx`、`src/features/comic/DrawingQueue.tsx`
+- 分镜生成与校验：`src-tauri/src/comic_storyboard.rs`
+- 漫画命令与候选落库：`src-tauri/src/commands/comic.rs`、`src-tauri/src/comic.rs`
 - Agent / 协作助手：`src/features/agent/AgentPage.tsx`
 - 正文：`src/features/studio/StudioPage.tsx`
 - 种子卡与叙事蓝本：`src/features/seed/SeedPage.tsx`
