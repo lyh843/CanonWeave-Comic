@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { ipc, type HarnessToolTrace } from "@/lib/ipc";
 
-export type AgentMode = "plan" | "write";
+export type AgentMode = "plan" | "write" | "comicManaged";
 
 export type LiveItem =
   | { type: "text"; text: string }
@@ -315,6 +315,7 @@ function ApprovalCard({
 }) {
   const [states, setStates] = useState<Record<string, ItemState>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const mark = (key: string, state: ItemState) => setStates((current) => ({ ...current, [key]: state }));
 
@@ -377,10 +378,14 @@ function ApprovalCard({
   );
 
   const acceptAll = async () => {
-    for (const item of pendingCandidates) {
-      // 逐条确认：每条仍走各自的校验与事务。
-      // eslint-disable-next-line no-await-in-loop
-      await run(item, true);
+    setBatchBusy(true);
+    try {
+      for (const item of pendingCandidates) {
+        // 逐条确认：每条仍走各自的校验与事务。
+        await run(item, true);
+      }
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -404,7 +409,7 @@ function ApprovalCard({
         {action.group === "candidates" && pendingCandidates.length > 1 ? (
           <button
             onClick={() => void acceptAll()}
-            disabled={Boolean(busy)}
+            disabled={Boolean(busy) || batchBusy}
             className="ml-auto rounded-full border border-teal/30 px-2 py-0.5 text-[10px] font-medium text-teal hover:bg-teal-soft disabled:opacity-50"
           >
             全部确认（{pendingCandidates.length}）
@@ -455,7 +460,7 @@ function ApprovalCard({
                   ) : (
                     <>
                       <button
-                        disabled={Boolean(busy)}
+                        disabled={Boolean(busy) || batchBusy}
                         onClick={() => void run(item, true)}
                         className="rounded-full bg-teal px-2.5 py-0.5 text-[10px] text-paper-raised hover:bg-teal-deep disabled:opacity-50"
                       >
@@ -463,7 +468,7 @@ function ApprovalCard({
                       </button>
                       {item.kind !== "blueprint" && item.kind !== "outline" ? (
                         <button
-                          disabled={Boolean(busy)}
+                          disabled={Boolean(busy) || batchBusy}
                           onClick={() => void run(item, false)}
                           className="rounded-full px-2 py-0.5 text-[10px] text-muted hover:bg-ink/5 hover:text-coral disabled:opacity-50"
                         >
@@ -506,6 +511,7 @@ export function ModeSwitch({
         [
           ["plan", "规划", "只读：阅读、检索、诊断和提问，不提出候选"],
           ["write", "执笔", "可提出候选；所有写入仍需你确认"],
+          ["comicManaged", "漫画托管", "本轮可直接保存漫画、绘制、选稿和导出"],
         ] as const
       ).map(([key, label, title]) => (
         <button

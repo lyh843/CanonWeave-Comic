@@ -1,5 +1,7 @@
 mod commands;
 mod comic;
+mod comic_agent;
+mod comic_layout;
 mod comic_sources;
 mod comic_storyboard;
 mod comic_visual;

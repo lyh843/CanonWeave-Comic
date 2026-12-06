@@ -446,8 +446,7 @@ export function AgentPage() {
                 执行记录
               </button>
             </div>
-            <Badge tone="teal">只读自动执行</Badge>
-            <Badge tone="amber">写入进入候选</Badge>
+            <Badge tone="teal">规划 · 执笔 · 漫画托管</Badge>
           </div>
         }
       />
@@ -478,7 +477,7 @@ export function AgentPage() {
             <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
               {runs.length === 0 ? (
                 <div className="px-3 py-10 text-center text-[10.5px] leading-5 text-muted">
-                  还没有 Run。描述目标后，Agent 会先读取项目，再把写入内容送进候选区。
+                  还没有执行记录。发送任务后，这里会显示工具调用和执行结果。
                 </div>
               ) : (
                 runs.map((run) => (

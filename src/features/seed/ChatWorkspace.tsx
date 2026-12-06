@@ -99,13 +99,16 @@ export function ChatWorkspace({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [agentMode, setAgentMode] = useState<AgentMode>(() => {
+  const [standardMode, setStandardMode] = useState<"plan" | "write">(() => {
     try {
       return window.localStorage.getItem("cw.agentMode") === "plan" ? "plan" : "write";
     } catch {
       return "write";
     }
   });
+  const [comicManaged, setComicManaged] = useState(false);
+  const [allowComicRemovals, setAllowComicRemovals] = useState(false);
+  const agentMode: AgentMode = comicManaged ? "comicManaged" : standardMode;
   const [live, setLive] = useState<LiveItem[] | null>(null);
   const [livePlan, setLivePlan] = useState<PlanItem[]>([]);
   const [tracesByRun, setTracesByRun] = useState<Record<string, HarnessToolTrace[]>>({});
@@ -295,7 +298,10 @@ export function ChatWorkspace({
   }, [active, onWorkflowComplete, refreshProject]);
 
   const changeAgentMode = (mode: AgentMode) => {
-    setAgentMode(mode);
+    setComicManaged(mode === "comicManaged");
+    setAllowComicRemovals(false);
+    if (mode === "comicManaged") return;
+    setStandardMode(mode);
     try {
       window.localStorage.setItem("cw.agentMode", mode);
     } catch {
@@ -375,8 +381,11 @@ export function ChatWorkspace({
     }
   };
 
-  const sendHarness = async (content: string) => {
+  const sendHarness = async (content: string, mode: AgentMode = agentMode) => {
     if (!active || sending) return;
+    const allowRemovals = mode === "comicManaged" && allowComicRemovals;
+    setComicManaged(false);
+    setAllowComicRemovals(false);
     setInput("");
     setSending(true);
     setError(null);
@@ -397,7 +406,7 @@ export function ChatWorkspace({
     };
     setMessages((prev) => [...prev, temp]);
     try {
-      const result = await ipc.harnessSend(active.id, content, agentMode);
+      const result = await ipc.harnessSend(active.id, content, mode, allowRemovals);
       setTracesByRun((current) => ({ ...current, [result.runId]: result.traces }));
       setMessages((prev) => [
         ...prev.filter((message) => message.id !== temp.id),
@@ -526,7 +535,7 @@ export function ChatWorkspace({
       return;
     }
     if (surface === "agent") {
-      await sendHarness(action.prompt);
+      await sendHarness(action.prompt, standardMode);
       return;
     }
     await runWorkflow(action.action, action.prompt);
@@ -832,7 +841,7 @@ export function ChatWorkspace({
               </div>
               <p className="mt-2 max-w-md text-[11.5px] leading-6 text-muted">
                 {surface === "agent"
-                  ? "Agent 可以浏览人物、章节、伏笔与线程，检索原文，诊断章节工艺，并把修改整理成候选。用 @ 引用资料，确认权始终在你手里。"
+                  ? "用 @ 引用项目资料。执笔模式提出候选；漫画托管可按你的任务直接修改漫画页稿、绘制和导出。"
                   : "讨论人物、规则或章节目标。AI 消息可以“采纳为”候选，确认后才进入正式表。"}
               </p>
               <div className="mt-5 flex flex-wrap justify-center gap-2">
@@ -977,7 +986,7 @@ export function ChatWorkspace({
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void send();
                 }
@@ -988,7 +997,7 @@ export function ChatWorkspace({
                   : "继续讨论，或让 AI 推演下一场…（Enter 发送，Shift+Enter 换行）"
               }
               disabled={sending}
-              className="pr-24"
+              className={surface === "agent" && comicManaged ? "pr-32" : "pr-24"}
             />
             <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5">
               {sending ? (
@@ -1003,7 +1012,7 @@ export function ChatWorkspace({
                 disabled={!input.trim() || sending || Boolean(workflowBusy) || !active}
                 icon={<ArrowUp size={13} />}
               >
-                发送
+                {surface === "agent" && comicManaged ? "授权并发送" : "发送"}
               </Button>
             </div>
           </div>
@@ -1012,9 +1021,17 @@ export function ChatWorkspace({
               {surface === "agent"
                 ? agentMode === "plan"
                   ? "规划：只读分析"
-                  : "执笔：写入只进候选区"
+                  : comicManaged
+                    ? "漫画托管：本次发送可直接改稿、绘制、选稿和导出"
+                    : "执笔：写入只进候选区"
                 : "对话不会自动写入正文或权威库"}
             </span>
+            {surface === "agent" && comicManaged && (
+              <label className="flex items-center gap-1.5" title="允许删除任务中指定的已有页、格、气泡或角色视觉档案">
+                <input type="checkbox" checked={allowComicRemovals} onChange={(e) => setAllowComicRemovals(e.target.checked)} />
+                允许删除
+              </label>
+            )}
             {surface === "agent" ? null : (
               <>
                 <span className="h-0.5 w-0.5 rounded-full bg-muted/50" />

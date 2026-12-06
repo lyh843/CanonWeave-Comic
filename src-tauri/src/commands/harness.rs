@@ -109,18 +109,25 @@ pub async fn harness_send(
     session_id: String,
     content: String,
     mode: String,
+    allow_comic_removals: Option<bool>,
 ) -> IpcResult<HarnessTurnResult> {
     let content = content.trim().to_string();
     if content.is_empty() {
         return Err("请输入要交给 Agent 的任务".into());
     }
     let mode = harness::normalize_mode(&mode).to_string();
+    let comic_managed = mode == harness::COMIC_MANAGED;
+    let allow_comic_removals = comic_managed && allow_comic_removals == Some(true);
     let client = super::seed::require_client(&state).map_err(|e| e.to_string())?;
 
     // 1. 落盘作者消息、建立 Run、准备上下文（只在这里短暂持锁）。
-    let (project_id, user_message, run_id, mut messages) = {
+    let (project_id, user_message, run_id, mut messages, comic_scope) = {
         let guard = state.project.lock().map_err(lock_err)?;
         let loaded = guard.as_ref().ok_or("尚未打开项目")?;
+        let comic_scope = comic_managed
+            .then(|| crate::comic_agent::Scope::capture(loaded))
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let pid = loaded.summary.id.clone();
         let conn = &loaded.conn;
         let history = chat::history_window(conn, &pid, &session_id, HISTORY_MESSAGES)
@@ -132,6 +139,9 @@ pub async fn harness_send(
             .map_err(|e| e.to_string())?;
         let system = harness::system_prompt(conn, &pid, &mode).map_err(|e| e.to_string())?;
         let mut messages = vec![json!({"role":"system","content":system})];
+        if comic_managed {
+            messages.push(json!({"role":"system","content": if allow_comic_removals { "本轮已勾选允许删除。只删除作者在本轮任务中明确指定的页、格、气泡或档案。" } else { "本轮未勾选允许删除，不要调用 remove 删除已有内容。" }}));
+        }
         if !session.summary.trim().is_empty() {
             messages.push(json!({
                 "role":"system",
@@ -160,6 +170,7 @@ pub async fn harness_send(
                 run_id: &run_id,
                 step_id: &step_id,
                 mode: &mode,
+                allow_comic_removals,
             };
             let outcome = harness::execute(&ctx, &call);
             let title = format!("附件 @{path}");
@@ -170,7 +181,7 @@ pub async fn harness_send(
             ));
         }
         messages.push(json!({"role":"user","content":format!("{content}{attachments}")}));
-        (pid, user_message, run_id, messages)
+        (pid, user_message, run_id, messages, comic_scope)
     };
     emit(
         &app,
@@ -228,7 +239,7 @@ pub async fn harness_send(
                 }
                 (visible, if last_turn { vec![] } else { calls })
             } else {
-                (output.content.clone(), output.tool_calls.clone())
+                (output.content.clone(), if last_turn { vec![] } else { output.tool_calls.clone() })
             };
             if calls.is_empty() {
                 // 部分模型偶尔把内部的函数调用标记当正文吐出来；这时工具没有执行，提醒它重新走工具接口。
@@ -271,6 +282,7 @@ pub async fn harness_send(
                     let (step_id, seq) = {
                         let guard = state.project.lock().map_err(lock_err)?;
                         let loaded = guard.as_ref().ok_or("尚未打开项目")?;
+                        if let Some(scope) = &comic_scope { scope.verify(loaded).map_err(|e| e.to_string())?; }
                         harness::begin_step(&loaded.conn, &run_id, call).map_err(|e| e.to_string())?
                     };
                     emit(
@@ -281,11 +293,21 @@ pub async fn harness_send(
                         &title,
                         json!({"stepId": step_id, "seq": seq, "toolName": call.name, "input": args}),
                     );
-                    let outcome = if harness::is_workflow_tool(&call.name) {
+                    let outcome = if call.name == "comic_manage" {
+                        if let Some(scope) = &comic_scope {
+                            match super::comic::managed(&app, &state, scope, args.clone(), &cancel).await {
+                                Ok((result, summary)) => ToolOutcome::ok(result.to_string(), summary),
+                                Err(error) => ToolOutcome::error(error),
+                            }
+                        } else {
+                            ToolOutcome::error("请由作者选择漫画托管模式后再提交任务")
+                        }
+                    } else if harness::is_workflow_tool(&call.name) {
                         run_workflow_tool(&app, &state, &mode, &call.name, &args, &user_message.id).await
                     } else {
                         let guard = state.project.lock().map_err(lock_err)?;
                         let loaded = guard.as_ref().ok_or("尚未打开项目")?;
+                        if let Some(scope) = &comic_scope { scope.verify(loaded).map_err(|e| e.to_string())?; }
                         let ctx = ToolContext {
                             conn: &loaded.conn,
                             project_id: &project_id,
@@ -293,12 +315,20 @@ pub async fn harness_send(
                             run_id: &run_id,
                             step_id: &step_id,
                             mode: &mode,
+                            allow_comic_removals,
                         };
-                        harness::execute(&ctx, call)
+                        let outcome = harness::execute(&ctx, call);
+                        if call.name == "comic_edit" && !outcome.failed {
+                            if let Ok(value) = serde_json::from_str::<Value>(&outcome.content) {
+                                let _ = app.emit("comic://changed", json!({"episodeId": value["episodeId"]}));
+                            }
+                        }
+                        outcome
                     };
                     {
                         let guard = state.project.lock().map_err(lock_err)?;
                         let loaded = guard.as_ref().ok_or("尚未打开项目")?;
+                        if let Some(scope) = &comic_scope { scope.verify(loaded).map_err(|e| e.to_string())?; }
                         let conn = &loaded.conn;
                         for candidate_id in &outcome.candidate_ids {
                             conn.execute(
@@ -375,6 +405,12 @@ pub async fn harness_send(
 
     let guard = state.project.lock().map_err(lock_err)?;
     let loaded = guard.as_ref().ok_or("尚未打开项目")?;
+    if let Some(scope) = &comic_scope {
+        // Finalize a stopped run on its own project even if the branch changed.
+        if scope.project_id != loaded.summary.id || scope.root != loaded.root {
+            return Err("项目已切换，漫画托管任务已停止".into());
+        }
+    }
     let conn = &loaded.conn;
     match outcome {
         Ok((final_text, plan)) => {

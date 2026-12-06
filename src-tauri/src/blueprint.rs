@@ -2055,6 +2055,7 @@ mod patch_tests {
                 run_id: &run_id,
                 step_id: &step_id,
                 mode: "write",
+                allow_comic_removals: false,
             },
             &call,
         );

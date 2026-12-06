@@ -619,11 +619,9 @@ pub fn pipeline(conn: &Connection, project_id: &str) -> AppResult<WorkflowPipeli
         ),
     ];
     let comics = crate::comic::list(conn, project_id)?;
-    let panels: Vec<_> = comics
-        .iter()
-        .flat_map(|d| &d.pages)
-        .flat_map(|p| &p.panels)
-        .collect();
+    let pages: Vec<_> = comics.iter().flat_map(|d| &d.pages).collect();
+    let layouts = pages.iter().filter(|p| p.layout_reviewed).count();
+    let panels: Vec<_> = pages.iter().flat_map(|p| &p.panels).collect();
     let described = panels
         .iter()
         .filter(|p| !p.description.trim().is_empty())
@@ -677,6 +675,17 @@ pub fn pipeline(conn: &Connection, project_id: &str) -> AppResult<WorkflowPipeli
             ),
             "comic",
             "用 comic_read 读取当前漫画话，按页检查分镜，使用 propose_comic_page 提出改进候选。",
+        ),
+        stage(
+            "comic_layout",
+            "画面布局",
+            "确认分格版式、阅读动线和气泡样式，再开始逐格绘制。",
+            !pages.is_empty() && layouts == pages.len(),
+            false,
+            ratio(layouts as i64, pages.len() as i64),
+            format!("{layouts}/{} 页已确认布局", pages.len()),
+            "comic",
+            "检查分格和气泡的阅读动线，提出布局建议；由我在漫画工坊确认布局。",
         ),
         stage(
             "comic_art",

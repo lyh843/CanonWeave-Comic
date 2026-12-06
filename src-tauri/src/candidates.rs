@@ -146,13 +146,15 @@ pub fn insert(
 }
 
 pub fn get(conn: &Connection, project_id: &str, id: &str) -> AppResult<Candidate> {
-    conn.query_row(
+    let mut candidate = conn.query_row(
         &format!("{SELECT} WHERE project_id=?1 AND id=?2"),
         params![project_id, id],
         candidate_from_row,
     )
     .optional()?
-    .ok_or_else(|| AppError::Message("找不到候选条目".into()))
+    .ok_or_else(|| AppError::Message("找不到候选条目".into()))?;
+    crate::comic::recover_storyboard_append(conn, project_id, &mut candidate)?;
+    Ok(candidate)
 }
 
 pub fn list_for_run(
@@ -207,6 +209,9 @@ pub fn list(
     drop(stmt);
     let target = crate::preferences::targets(conn, project_id, None)?;
     let mut rows = rows;
+    for candidate in &mut rows {
+        crate::comic::recover_storyboard_append(conn, project_id, candidate)?;
+    }
     rows.sort_by(|left, right| {
         let rank = |risk: &str| match risk {
             "L3" => 0,

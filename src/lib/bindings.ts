@@ -205,7 +205,7 @@ export const commands = {
 	embeddingIndex: (rebuild: boolean) => typedError<EmbeddingIndexResult, string>(__TAURI_INVOKE("embedding_index", { rebuild })),
 	embeddingCancelIndex: () => typedError<null, string>(__TAURI_INVOKE("embedding_cancel_index")),
 	hybridSearch: (query: string, limit: number | null) => typedError<HybridSearchResult, string>(__TAURI_INVOKE("hybrid_search", { query, limit })),
-	harnessSend: (sessionId: string, content: string, mode: string) => typedError<HarnessTurnResult, string>(__TAURI_INVOKE("harness_send", { sessionId, content, mode })),
+	harnessSend: (sessionId: string, content: string, mode: string, allowComicRemovals: boolean | null) => typedError<HarnessTurnResult, string>(__TAURI_INVOKE("harness_send", { sessionId, content, mode, allowComicRemovals })),
 	harnessCancel: (sessionId: string) => typedError<boolean, string>(__TAURI_INVOKE("harness_cancel", { sessionId })),
 	harnessTraces: (runId: string) => typedError<HarnessToolTrace[], string>(__TAURI_INVOKE("harness_traces", { runId })),
 	harnessPaths: () => typedError<string[], string>(__TAURI_INVOKE("harness_paths")),
@@ -548,14 +548,32 @@ export type ChatSessionCreateInput = {
 	parentSessionId: string | null,
 };
 
-export type ComicBubble = {
+export type ComicBubble = ComicBubble_Serialize | ComicBubble_Deserialize;
+
+export type ComicBubbleStyle = "oval" | "rounded" | "burst" | "cloud" | "whisper" | "box";
+
+export type ComicBubble_Deserialize = {
 	id?: string,
 	kind: string,
+	style?: ComicBubbleStyle | null,
 	speaker: string,
 	text: string,
 	rect: ComicRect,
 	fontSize: number | null,
 	vertical?: boolean,
+	tailX: number | null,
+	tailY: number | null,
+};
+
+export type ComicBubble_Serialize = {
+	id: string,
+	kind: string,
+	style?: ComicBubbleStyle | null,
+	speaker: string,
+	text: string,
+	rect: ComicRect,
+	fontSize: number | null,
+	vertical: boolean,
 	tailX: number | null,
 	tailY: number | null,
 };
@@ -603,7 +621,7 @@ export type ComicEpisode_Deserialize = {
 	outlineId?: string | null,
 	references?: ComicReference[],
 	cast?: ComicCast_Deserialize[],
-	pages: ComicPage[],
+	pages: ComicPage_Deserialize[],
 	revision?: number,
 	updatedAt?: string,
 };
@@ -617,7 +635,7 @@ export type ComicEpisode_Serialize = {
 	outlineId?: string | null,
 	references?: ComicReference[],
 	cast: ComicCast_Serialize[],
-	pages: ComicPage[],
+	pages: ComicPage_Serialize[],
 	revision: number,
 	updatedAt: string,
 };
@@ -645,25 +663,60 @@ export type ComicImageConfig_Serialize = {
 	hasApiKey: boolean,
 };
 
-export type ComicPage = {
+export type ComicPage = ComicPage_Serialize | ComicPage_Deserialize;
+
+export type ComicPage_Deserialize = {
 	id?: string,
 	title: string,
 	hook: string,
-	panels: ComicPanel[],
+	layoutReviewed?: boolean,
+	panels: ComicPanel_Deserialize[],
 };
 
-export type ComicPanel = {
+export type ComicPage_Serialize = {
+	id: string,
+	title: string,
+	hook: string,
+	layoutReviewed: boolean,
+	panels: ComicPanel_Serialize[],
+};
+
+export type ComicPanel = ComicPanel_Serialize | ComicPanel_Deserialize;
+
+export type ComicPanelShape = "slantEnd" | "slantStart";
+
+export type ComicPanel_Deserialize = {
 	id?: string,
 	purpose: string,
 	shot: string,
 	description: string,
 	castIds?: string[],
 	rect: ComicRect,
+	shape?: ComicPanelShape | null,
+	/**  Clockwise points in the panel's local 0–1 bounding rectangle. */
+	corners?: [([(number | null), (number | null)]), ([(number | null), (number | null)]), ([(number | null), (number | null)]), ([(number | null), (number | null)])] | null,
 	cropX?: number | null,
 	cropY?: number | null,
 	zoom?: number | null,
-	bubbles?: ComicBubble[],
+	bubbles?: ComicBubble_Deserialize[],
 	selectedRenderId?: string | null,
+};
+
+export type ComicPanel_Serialize = {
+	id: string,
+	purpose: string,
+	shot: string,
+	description: string,
+	castIds: string[],
+	rect: ComicRect,
+	shape?: ComicPanelShape | null,
+	/**  Clockwise points in the panel's local 0–1 bounding rectangle. */
+	corners?: [([(number | null), (number | null)]), ([(number | null), (number | null)]), ([(number | null), (number | null)]), ([(number | null), (number | null)])] | null,
+	cropX: number | null,
+	cropY: number | null,
+	zoom: number | null,
+	bubbles: ComicBubble_Serialize[],
+	selectedRenderId: string | null,
 };
 
 export type ComicProjectSources = {

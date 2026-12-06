@@ -96,12 +96,25 @@ pub struct ComicProjectSources {
     pub references: Vec<ComicReferenceOption>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ComicBubbleStyle {
+    Oval,
+    Rounded,
+    Burst,
+    Cloud,
+    Whisper,
+    Box,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ComicBubble {
     #[serde(default)]
     pub id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<ComicBubbleStyle>,
     pub speaker: String,
     pub text: String,
     pub rect: ComicRect,
@@ -110,6 +123,13 @@ pub struct ComicBubble {
     pub vertical: bool,
     pub tail_x: f64,
     pub tail_y: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ComicPanelShape {
+    SlantEnd,
+    SlantStart,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -123,6 +143,11 @@ pub struct ComicPanel {
     #[serde(default)]
     pub cast_ids: Vec<String>,
     pub rect: ComicRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ComicPanelShape>,
+    /// Clockwise points in the panel's local 0–1 bounding rectangle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corners: Option<[[f64; 2]; 4]>,
     #[serde(default = "center")]
     pub crop_x: f64,
     #[serde(default = "center")]
@@ -149,6 +174,8 @@ pub struct ComicPage {
     pub id: String,
     pub title: String,
     pub hook: String,
+    #[serde(default)]
+    pub layout_reviewed: bool,
     pub panels: Vec<ComicPanel>,
 }
 

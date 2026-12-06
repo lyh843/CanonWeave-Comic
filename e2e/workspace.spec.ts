@@ -1243,6 +1243,8 @@ async function installMock(page: import("@playwright/test").Page) {
             case "harness_traces":
               return (window as any).__harnessTraces ?? [];
             case "harness_send": {
+              const sent = ((window as any).__sentHarness ??= []);
+              sent.push({ mode: args?.mode, allowComicRemovals: args?.allowComicRemovals });
               const traces = [
                 {
                   stepId: "hs1",
@@ -1551,6 +1553,29 @@ test("workspace pages render with local fixture data", async ({ page }) => {
   await expect(page.getByText("FTS + 向量 + 图谱", { exact: false })).toBeVisible();
   await page.waitForTimeout(250);
   await page.screenshot({ path: path.join("test-results", "hybrid-search.png") });
+});
+
+test("comic delegation and removal permission apply only to the authorized turn", async ({ page }) => {
+  await installMock(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "创作助手", exact: true }).click();
+  const input = page.getByPlaceholder(/交给 Agent 的任务/);
+  await page.getByRole("radio", { name: "执笔" }).click();
+  await page.getByRole("radio", { name: "漫画托管" }).click();
+  const allowRemovals = page.getByRole("checkbox", { name: "允许删除" });
+  await expect(allowRemovals).not.toBeChecked();
+  await allowRemovals.check();
+  await input.fill("删除第一话末页的空白格");
+  await page.getByRole("button", { name: "授权并发送", exact: true }).click();
+  await expect(page.getByRole("radio", { name: "执笔" })).toHaveAttribute("aria-checked", "true");
+  await expect(allowRemovals).toHaveCount(0);
+  await expect(input).toBeEnabled();
+  await input.fill("帮我检查当前章的叙事节奏");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__sentHarness)).toEqual([
+    { mode: "comicManaged", allowComicRemovals: true },
+    { mode: "write", allowComicRemovals: false },
+  ]);
 });
 
 test("agent workbench fits both desktop review sizes", async ({ page }) => {

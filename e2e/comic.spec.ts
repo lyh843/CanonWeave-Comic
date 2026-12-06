@@ -39,6 +39,8 @@ async function mockComic(page: Page, hasProject = true) {
       updatedAt: "2026-11-13T08:00:00Z",
     };
     const jobs: any[] = [];
+    let storyboardCandidate: any = null;
+    const appendCandidates: any[] = [];
     const visual = {
       referenceMode: false,
       profiles: [] as { castId: string; appearance: string; referenceHash: string | null }[],
@@ -83,6 +85,19 @@ async function mockComic(page: Page, hasProject = true) {
       failImageSave: false,
       failEmbeddingSave: false,
       savedEpisode: null as any,
+      acceptedStoryboardPages: [] as string[],
+      seedPendingAppends: () => {
+        for (const [id, title] of [["door", "打开车厢门"], ["arrival", "列车靠站"]]) {
+          appendCandidates.push({ id, payload: { ...clone(document),
+            storyboardAppend: { pageIds: [id] },
+            pages: [...clone(document.pages), { id, title, hook: "", panels: [panel(`${id}-panel`, 0.52)] }],
+          } });
+        }
+      },
+      updateSavedPanel: (index: number, description: string) => {
+        document.pages[0].panels[index].description = description;
+        document.revision++;
+      },
       storyboardRequest: null as any,
       queueItems: [] as any[],
       queuedSelections: [] as any[],
@@ -246,6 +261,9 @@ async function mockComic(page: Page, hasProject = true) {
               references: [{ reference: { kind: "knowledge", id: "ticket" }, title: "湿车票", summary: "票角焦黑" }],
             };
           case "comic_episode_save":
+            if (args.input.id && args.input.revision !== document.revision) {
+              throw new Error("这一话已被其他操作修改，请重新载入后再保存");
+            }
             document = {
               ...clone(args.input),
               id: args.input.id || "new",
@@ -255,7 +273,13 @@ async function mockComic(page: Page, hasProject = true) {
             return clone(document);
           case "comic_storyboard_generate":
             state.storyboardRequest = clone(args);
-            return {};
+            storyboardCandidate = { id: "storyboard", payload: {
+              ...clone(document), pages: [...clone(document.pages), {
+                id: "layout-page", title: "待排版的一页", hook: "", layoutReviewed: false,
+                panels: [panel("layout-first", 0.52), panel("layout-second", 0.05)],
+              }],
+            } };
+            return clone(storyboardCandidate);
           case "comic_renders":
             return clone(jobs);
           case "comic_queue_items":
@@ -327,7 +351,7 @@ async function mockComic(page: Page, hasProject = true) {
               latencyMs: 10,
             };
           case "candidate_list":
-            return [];
+            return clone(storyboardCandidate ? [storyboardCandidate, ...appendCandidates] : appendCandidates);
           case "comic_render_page": {
             const panels = document.pages.find(
               (p: any) => p.id === args.pageId,
@@ -378,6 +402,20 @@ async function mockComic(page: Page, hasProject = true) {
           case "comic_asset_data":
             return artwork;
           case "candidate_accept": {
+            const append = appendCandidates.findIndex((candidate) => candidate.id === args.id);
+            if (append !== -1) {
+              const [candidate] = appendCandidates.splice(append, 1);
+              document.pages.push(candidate.payload.pages.at(-1));
+              document.revision++;
+              state.acceptedStoryboardPages.push(candidate.id);
+              return { candidate: {}, createdId: document.id };
+            }
+            if (storyboardCandidate?.id === args.id) {
+              document = clone(storyboardCandidate.payload);
+              document.revision++;
+              storyboardCandidate = null;
+              return { candidate: {}, createdId: document.id };
+            }
             const job = jobs.find((j) => j.candidateId === args.id);
             job.reviewStatus = "accepted";
             document.pages
@@ -533,6 +571,110 @@ test("comic lettering, layout history, saving and unsaved navigation", async ({
     .getByRole("button", { name: "这封信来自明天。", exact: true })
     .click();
   await expect(page.getByLabel("气泡文字")).toHaveValue("这封信来自明天。");
+});
+
+test("confirmed storyboard opens layout, where presets and bubble styles can be saved", async ({ page }) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "脚本", exact: true }).click();
+  await page.getByRole("button", { name: "生成分页分镜", exact: true }).click();
+  await page.getByRole("button", { name: "生成候选", exact: true }).click();
+  await page.getByRole("button", { name: "确认分镜", exact: true }).click();
+  const layout = page.getByRole("region", { name: "分格版式" });
+  await expect(page.getByAltText("待排版的一页")).toBeVisible();
+  await expect(layout.getByLabel("版式格数")).toHaveValue("2");
+  await expect(layout.getByRole("option", { name: "1 格", exact: true })).toBeDisabled();
+  await layout.getByRole("button", { name: "斜切双格" }).click();
+
+  await page.getByRole("button", { name: "分镜", exact: true }).click();
+  await page.getByRole("button", { name: "添加气泡" }).click();
+  await page.getByLabel("气泡文字").fill("这封信来自明天。 ");
+  await page.getByRole("button", { name: "布局", exact: true }).click();
+  await page.getByLabel("气泡样式").selectOption("burst");
+  const confirm = page.getByRole("button", { name: "确认布局并保存" });
+  await confirm.click();
+  await expect(layout.getByText("已确认", { exact: true })).toBeVisible();
+  const savedLayout = () => page.evaluate(() => (window as any).__comicState.savedEpisode.pages[1]);
+  expect(await savedLayout()).toMatchObject({ layoutReviewed: true, panels: [
+    { id: "layout-first", shape: "slantEnd", bubbles: [{ style: "burst", text: "这封信来自明天。 " }] },
+    { id: "layout-second", shape: "slantStart" },
+  ] });
+
+  await layout.getByLabel("版式格数").selectOption("4");
+  await layout.getByRole("button", { name: "经典四格" }).click();
+  await expect(layout.getByText("待确认", { exact: true })).toBeVisible();
+  await confirm.click();
+  await expect(layout.getByText("已确认", { exact: true })).toBeVisible();
+  const updated = await savedLayout();
+  expect(updated.panels).toHaveLength(4);
+  expect(updated.panels[0]).toMatchObject({ id: "layout-first", bubbles: [{ style: "burst" }] });
+  expect(updated.panels[0].rect.x).toBeGreaterThan(updated.panels[1].rect.x);
+  expect(updated.panels[2].description).toBe("");
+});
+
+test("a panel corner can be dragged and its custom angle saved or reset", async ({ page }) => {
+  await mockComic(page);
+  await page.getByRole("button", { name: "画面布局", exact: true }).click();
+  await page.getByRole("button", { name: "调整分格四角" }).click();
+  const corner = page.getByRole("button", { name: "拖动右上角" });
+  await corner.scrollIntoViewIfNeeded();
+  const position = (await corner.boundingBox())!;
+  const x = position.x + position.width / 2;
+  const y = position.y + position.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x - 30, y + 40, { steps: 5 });
+  await page.mouse.up();
+  await page.getByRole("button", { name: "确认布局并保存" }).click();
+  await expect(page.getByText("已确认", { exact: true })).toBeVisible();
+
+  const savedPanels = () => page.evaluate(() => (window as any).__comicState.savedEpisode.pages[0].panels);
+  const [first, second] = await savedPanels();
+  expect(first.corners[1][0]).toBeLessThan(1);
+  expect(first.corners[1][1]).toBeGreaterThan(0);
+  expect(first.description).toContain("未署名");
+  expect(second.corners).toBeUndefined();
+
+  await page.getByRole("button", { name: "恢复矩形" }).click();
+  await page.getByRole("button", { name: "确认布局并保存" }).click();
+  await expect(page.getByText("已确认", { exact: true })).toBeVisible();
+  expect((await savedPanels())[0].corners).toBeUndefined();
+});
+
+test("two pending append candidates are confirmed in checkbox order", async ({ page }) => {
+  await mockComic(page);
+  await page.evaluate(() => (window as any).__comicState.seedPendingAppends());
+  await page.getByRole("button", { name: "脚本", exact: true }).click();
+  await page.getByRole("checkbox", { name: /勾选 列车靠站/ }).check({ timeout: 10_000 });
+  await page.getByRole("checkbox", { name: /勾选 打开车厢门/ }).check();
+  await page.getByRole("button", { name: "确认所选分镜（2 份）" }).click();
+  await expect(page.getByText("已确认 2 份分镜候选")).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__comicState.acceptedStoryboardPages)).toEqual(["arrival", "door"]);
+  await expect(page.getByRole("button", { name: "第 3 页", exact: true })).toBeVisible();
+});
+
+test("concurrent comic saves merge across panels and keep conflicting drafts editable", async ({ page }) => {
+  await mockComic(page);
+  const savedPanels = () => page.evaluate(() => (window as any).__comicState.savedEpisode.pages[0].panels);
+  const remoteEdit = (index: number, text: string) =>
+    page.evaluate(([i, value]) => (window as any).__comicState.updateSavedPanel(i, value), [index, text]);
+  const save = page.getByRole("button", { name: "保存", exact: true });
+  await page.getByRole("button", { name: "选择第 1 格" }).click();
+  await page.getByLabel("画面描述").fill("我的第一格");
+  await remoteEdit(1, "另外保存的第二格");
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect((await savedPanels()).map((panel: any) => panel.description)).toEqual(["我的第一格", "另外保存的第二格"]);
+
+  await page.getByLabel("画面描述").fill("留在编辑器里的草稿");
+  await remoteEdit(0, "另外保存的第一格");
+  await save.click();
+  await expect(page.getByRole("alert")).toContainText("第 1 页 · 第 1 格 · 画面描述");
+  await expect(page.getByLabel("画面描述")).toHaveValue("留在编辑器里的草稿");
+  await page.getByRole("button", { name: "冲突处用我的草稿" }).click();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect((await savedPanels()).map((panel: any) => panel.description)).toEqual(["留在编辑器里的草稿", "另外保存的第二格"]);
 });
 
 test("comic settings and narrow viewport remain usable", async ({ page }) => {

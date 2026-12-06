@@ -152,11 +152,12 @@ export type { ComicCast, ComicRender, ComicCheck, ComicImageConfig, EmbeddingCre
 export type { ComicChapterSource, ComicProjectSources, ComicReference, ComicReferenceOption } from "./bindings";
 // Rust normalizes serde defaults and validates finite geometry before storing or returning a comic.
 // The generated wire types also cover deserialization, where these fields may be omitted.
-type OptionalComicLinks = "outlineId" | "references" | "sourceCharacterId";
+type OptionalComicFields<T> = "outlineId" | "references" | "sourceCharacterId"
+  | (T extends { rect: unknown } ? "shape" | "corners" | "style" : never);
 type CompleteComic<T> = T extends (infer Item)[] ? CompleteComic<Item>[]
-  : T extends object ? { [Key in Exclude<keyof T, OptionalComicLinks>]-?: Key extends "selectedRenderId"
+  : T extends object ? { [Key in Exclude<keyof T, OptionalComicFields<T>>]-?: Key extends "selectedRenderId"
     ? Exclude<T[Key], undefined> : CompleteComic<NonNullable<T[Key]>> }
-    & Pick<T, Extract<keyof T, OptionalComicLinks>>
+    & Pick<T, Extract<keyof T, OptionalComicFields<T>>>
   : NonNullable<T>;
 export type ComicEpisode = CompleteComic<import("./bindings").ComicEpisode>;
 export type ComicPage = CompleteComic<import("./bindings").ComicPage>;
@@ -572,8 +573,8 @@ export const ipc = {
   hybridSearch: (query: string, limit: number | null = 12) =>
     guarded(async () => unwrap(await commands.hybridSearch(query, limit))),
 
-  harnessSend: (sessionId: string, content: string, mode: "plan" | "write") =>
-    guarded(async () => unwrap(await commands.harnessSend(sessionId, content, mode))),
+  harnessSend: (sessionId: string, content: string, mode: "plan" | "write" | "comicManaged", allowComicRemovals = false) =>
+    guarded(async () => unwrap(await commands.harnessSend(sessionId, content, mode, allowComicRemovals))),
   harnessCancel: (sessionId: string) =>
     guarded(async () => unwrap(await commands.harnessCancel(sessionId))),
   harnessTraces: (runId: string) =>

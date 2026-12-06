@@ -53,41 +53,25 @@ import {
 import { useAppStore } from "@/stores/ui";
 import { ComicCanvas } from "./ComicCanvas";
 import { DrawingQueue } from "./DrawingQueue";
+import { BubbleStylePicker, LayoutControls } from "./LayoutControls";
+import { mergeComicDraft } from "./comicDraft";
+import { applySlots, newPanel, outlineGeometry, pageLayoutKey, panelCorners, PANEL_COUNTS, PRESETS, slotsFor, type LayoutSlot, type PanelOutline } from "./comicLayout";
 import { ChapterSourceSelect, EpisodeReferences } from "./ComicSourceControls";
 import { ImageModelSettings as ImageSettings } from "@/features/settings/ImageModelSettings";
 import "./comic.css";
 
 const uid = () => crypto.randomUUID();
-const newPanel = (rect: ComicRect): ComicPanel => ({
-  id: uid(),
-  purpose: "",
-  shot: "medium",
-  description: "",
-  castIds: [],
-  rect,
-  cropX: 0.5,
-  cropY: 0.5,
-  zoom: 1,
-  bubbles: [],
-  selectedRenderId: null,
-});
 function newPage(index: number, count = 3, rtl = true): Page {
-  const rows = count === 4 ? 2 : count;
-  return {
+  const page: Page = {
     id: uid(),
     title: `第 ${index} 页`,
     hook: "",
-    panels: Array.from({ length: count }, (_, i) => {
-      const columns = count === 4 ? 2 : 1;
-      const col = rtl ? columns - 1 - (i % columns) : i % columns;
-      return newPanel({
-        x: 0.04 + col * 0.47,
-        y: 0.035 + Math.floor(i / columns) * (0.93 / rows),
-        width: columns === 2 ? 0.45 : 0.92,
-        height: 0.93 / rows - 0.015,
-      });
-    }),
+    layoutReviewed: false,
+    panels: [],
   };
+  const preset = PRESETS.find((preset) => preset.slots.length === count);
+  if (preset) page.panels = applySlots(page, slotsFor(preset, rtl));
+  return page;
 }
 const blank = (): ComicEpisode => ({
   id: "",
@@ -102,25 +86,35 @@ const blank = (): ComicEpisode => ({
 });
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+class DraftNeedsResolution extends Error {}
+
+const isRevisionConflict = (e: unknown) =>
+  /这一话已被其他操作修改|分镜版本已变化/.test(message(e));
+const appendedPageIds = (candidate: Candidate): string[] =>
+  Array.isArray(candidate.payload.storyboardAppend?.pageIds) ? candidate.payload.storyboardAppend.pageIds : [];
+const scopedStoryboard = (candidate: Candidate) => !!candidate.payload.storyboardPage?.pageId || appendedPageIds(candidate).length > 0;
 
 export function ComicPage() {
   const [episodes, setEpisodes] = useState<ComicEpisode[]>([]);
   const [doc, setDoc] = useState<ComicEpisode | null>(null);
   const [saved, setSaved] = useState("");
+  const [conflictingVersion, setConflictingVersion] = useState<ComicEpisode | null>(null);
   const [pageId, setPageId] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [renders, setRenders] = useState<ComicRender[]>([]);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [candidateOrder, setCandidateOrder] = useState<string[]>([]);
   const [queue, setQueue] = useState<{ episodeId: string; items: ComicQueueItem[] } | null>(null);
   const [checks, setChecks] = useState<ComicCheck[]>([]);
   const [visual, setVisual] = useState<{ episodeId: string; state: ComicVisualState } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<"panel" | "episode" | "cast" | "checks">(
+  const [tab, setTab] = useState<"panel" | "episode" | "layout" | "cast" | "checks">(
     "panel",
   );
   const [preview, setPreview] = useState(false);
+  const [cornerEdit, setCornerEdit] = useState(false);
   const [settings, setSettings] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("第一话");
@@ -138,6 +132,16 @@ export function ComicPage() {
   const notify = useAppStore((s) => s.notify);
   const project = useAppStore((s) => s.project);
   const dirty = doc !== null && JSON.stringify(doc) !== saved;
+  const latest = episodes.find((episode) => episode.id === doc?.id);
+  const hasBatchCandidates = candidates.filter(scopedStoryboard).length > 1;
+  const selectedCandidates = candidateOrder.flatMap((id) => {
+    const candidate = candidates.find((item) => item.id === id && item.payload.id === doc?.id);
+    return candidate && scopedStoryboard(candidate) ? [candidate] : [];
+  });
+  const conflictBaseline = conflictingVersion && latest && latest.revision > conflictingVersion.revision
+    ? latest : conflictingVersion;
+  const saveConflict = doc && saved && conflictBaseline
+    ? mergeComicDraft(JSON.parse(saved), doc, conflictBaseline) : null;
   const page = doc?.pages.find((p) => p.id === pageId) ?? doc?.pages[0];
   const pageIndex = doc?.pages.findIndex((p) => p.id === page?.id) ?? 0;
   const panel = page?.panels.find(
@@ -153,6 +157,7 @@ export function ComicPage() {
     (value: ComicEpisode) => {
       setDoc(value);
       setSaved(JSON.stringify(value));
+      setConflictingVersion(null);
       setDirty(false);
       undo.current = [];
       redo.current = [];
@@ -263,12 +268,26 @@ export function ComicPage() {
     };
   }, [doc?.id, refresh]);
 
+  useEffect(() => {
+    if (!dirty && !busy && latest && doc && latest.revision > doc.revision) {
+      install(latest);
+      setExports([]);
+    }
+  }, [dirty, busy, latest, doc, install]);
+
   const edit = (fn: (draft: ComicEpisode) => void) => {
-    if (!doc) return;
+    if (!doc || busy) return;
     undo.current = [...undo.current.slice(-29), doc];
     redo.current = [];
     const next = structuredClone(doc);
     fn(next);
+    const reviewed = new Map(doc.pages.filter((p) => p.layoutReviewed).map((p) => [p.id, p]));
+    for (const page of next.pages) {
+      const before = reviewed.get(page.id);
+      if (before && (doc.readingDirection !== next.readingDirection || pageLayoutKey(before) !== pageLayoutKey(page))) {
+        page.layoutReviewed = false;
+      }
+    }
     setDoc(next);
     setExports([]);
   };
@@ -326,17 +345,82 @@ export function ComicPage() {
     try {
       await action();
     } catch (e) {
-      setError(message(e));
+      if (!(e instanceof DraftNeedsResolution)) setError(message(e));
     } finally {
       setBusy(null);
     }
   };
-  const persist = async () => {
-    if (!doc) return null;
-    const value = await ipc.comicSave(doc);
+  const acceptStoryboards = (items: Candidate[]) =>
+    run("accept", async () => {
+      if (!doc || !items.length) return;
+      if (dirty) throw new Error("请先保存当前修改，再确认分镜候选。");
+      const accepted: Candidate[] = [];
+      const conflicts: string[] = [];
+      for (const candidate of items) {
+        try {
+          await ipc.candidateAccept(candidate.id);
+          accepted.push(candidate);
+        } catch (cause) {
+          conflicts.push(message(cause));
+        }
+      }
+      const list = await refresh(doc.id);
+      const updated = list.find((episode) => episode.id === doc.id);
+      if (updated && accepted.length) {
+        install(updated);
+        setCandidateOrder((order) => order.filter((id) => !accepted.some((candidate) => candidate.id === id)));
+        if (!conflicts.length) {
+          const first = accepted[0];
+          const wanted = first.payload.storyboardPage?.pageId ?? appendedPageIds(first)[0];
+          const target = updated.pages.find((p) => p.id === wanted)
+            ?? updated.pages.find((p) => !doc.pages.some((old) => old.id === p.id))
+            ?? updated.pages.find((p) => !p.layoutReviewed) ?? updated.pages[0];
+          if (target) {
+            setPageId(target.id);
+            setSelectedId(target.panels[0]?.id ?? null);
+            setPreview(false);
+            setTab("layout");
+          }
+        }
+        await useAppStore.getState().refreshProject();
+        if (items.length > 1) notify(`已确认 ${accepted.length} 份分镜候选`);
+      }
+      if (conflicts.length) setError(`${items.length > 1 ? `${conflicts.length} 份候选未确认：` : ""}${[...new Set(conflicts)].join("；")}`);
+    });
+  const persist = async (draft = doc) => {
+    if (!draft) return null;
+    let value: ComicEpisode;
+    try {
+      value = await ipc.comicSave(draft);
+    } catch (error) {
+      if (!saved || !isRevisionConflict(error)) throw error;
+      const base: ComicEpisode = JSON.parse(saved);
+      const newer = (await ipc.comicEpisodes()).find((episode) => episode.id === draft.id);
+      if (!newer || newer.revision <= base.revision || base.id !== draft.id) throw error;
+      const merged = mergeComicDraft(base, draft, newer);
+      if (merged.conflicts.length) {
+        setConflictingVersion(newer);
+        throw new DraftNeedsResolution();
+      }
+      try {
+        value = await ipc.comicSave(merged.doc);
+      } catch (retryError) {
+        if (isRevisionConflict(retryError)) throw new Error("这一话刚又有更新，草稿仍保留，请再点一次保存。");
+        throw retryError;
+      }
+    }
     install(value);
     await refresh(value.id);
     return value;
+  };
+  const resolveDraft = (prefer: "draft" | "saved") => {
+    if (busy || !doc || !saved || !conflictBaseline) return;
+    const merged = mergeComicDraft(JSON.parse(saved), doc, conflictBaseline, prefer);
+    install(conflictBaseline);
+    setDoc(merged.doc);
+    setError(null);
+    setExports([]);
+    notify("草稿已与最新版本合并，请检查后保存");
   };
   const save = () =>
     run("save", async () => {
@@ -344,6 +428,32 @@ export function ComicPage() {
       notify("漫画分镜已保存");
     });
   const ensureSaved = async () => (dirty ? persist() : doc);
+  const confirmLayout = () =>
+    run("layout", async () => {
+      if (!doc || !page?.panels.length) return;
+      const value = await persist({ ...doc, pages: doc.pages.map((p) => p.id === page.id ? { ...p, layoutReviewed: true } : p) });
+      await useAppStore.getState().refreshProject();
+      if (value?.pages.find((p) => p.id === page.id)?.layoutReviewed) notify("本页画面布局已确认");
+      else notify("已合并并保存，请检查更新后的版式，再确认布局");
+    });
+  const applyLayout = (slots: LayoutSlot[]) => {
+    if (!page || slots.length < page.panels.length) return;
+    const panels = applySlots(page, slots);
+    edit((next) => {
+      const target = next.pages.find((p) => p.id === page.id);
+      if (target) target.panels = panels;
+    });
+    if (!object) setSelectedId(panels[0]?.id ?? null);
+  };
+  const editCorners = (points: PanelOutline) => {
+    if (!panel) return;
+    const geometry = outlineGeometry(points);
+    if (geometry) patchPanel({ ...geometry, shape: undefined });
+  };
+  const toggleCornerEdit = () => {
+    if (!cornerEdit) setSelectedId(panel?.id ?? page?.panels[0]?.id ?? null);
+    setCornerEdit(!cornerEdit);
+  };
   const updateVisual = (update: ComicVisualUpdate) =>
     run("visual", async () => {
       const value = await ensureSaved();
@@ -384,6 +494,8 @@ export function ComicPage() {
       next.pages.push(p);
       setPageId(p.id);
       setSelectedId(p.panels[0]?.id ?? null);
+      setPreview(false);
+      setTab("layout");
     });
   const remove = () => {
     if (
@@ -438,7 +550,7 @@ export function ComicPage() {
     run("select", async () => {
       const value = await ensureSaved();
       if (!value) return;
-      if (render.reviewStatus === "accepted") await ipc.comicSelect(render.id);
+      if (render.reviewStatus === "accepted" || !render.candidateId) await ipc.comicSelect(render.id);
       else if (render.candidateId)
         await ipc.candidateAccept(render.candidateId);
       const list = await refresh(value.id);
@@ -523,6 +635,20 @@ export function ComicPage() {
           >
             {preview ? <Pencil size={16} /> : <Eye size={16} />}
           </IconButton>
+          <Button
+            size="sm"
+            icon={<Wand2 size={14} />}
+            title={dirty ? "请先保存漫画草稿" : "把当前漫画位置带到创作助手"}
+            disabled={dirty || !!busy}
+            onClick={() => {
+              const context = doc ? `漫画《${doc.title}》（话 ID：${doc.id}）${page ? `，第 ${pageIndex + 1} 页（页 ID：${page.id}）` : ""}${panel ? `，当前格（格 ID：${panel.id}）` : ""}。\n` : "";
+              const store = useAppStore.getState();
+              store.setAgentDraft(`${context}任务：`);
+              store.setNav("agent");
+            }}
+          >
+            交给 AI
+          </Button>
           <Button size="sm" icon={<Settings2 size={14} />} onClick={() => setSettings(true)}>生图设置</Button>
           <Button
             size="sm"
@@ -562,6 +688,24 @@ export function ComicPage() {
           <IconButton label="关闭错误" onClick={() => setError(null)}>
             <X size={14} />
           </IconButton>
+        </div>
+      )}
+      {saveConflict && (
+        <div className="comic-banner comic-conflict" role="alert">
+          <div>
+            <strong>{saveConflict.conflicts.length ? "这几个位置也有新的已保存改动，当前草稿仍保留：" : "当前草稿已不再与最新版本冲突。"}</strong>
+            {saveConflict.conflicts.length > 0 && (
+              <div>{saveConflict.conflicts.slice(0, 5).join("、")}{saveConflict.conflicts.length > 5 ? ` 等 ${saveConflict.conflicts.length} 处` : ""}</div>
+            )}
+          </div>
+          <div className="comic-action-row">
+            {saveConflict.conflicts.length ? (
+              <>
+                <Button size="sm" disabled={!!busy} onClick={() => resolveDraft("draft")}>冲突处用我的草稿</Button>
+                <Button size="sm" disabled={!!busy} onClick={() => resolveDraft("saved")}>冲突处用已保存版</Button>
+              </>
+            ) : <Button size="sm" disabled={!!busy} onClick={() => resolveDraft("draft")}>合并到当前草稿</Button>}
+          </div>
         </div>
       )}
       {exports.length > 0 && (
@@ -640,6 +784,7 @@ export function ComicPage() {
                           top: `${panel.rect.y * 100}%`,
                           width: `${panel.rect.width * 100}%`,
                           height: `${panel.rect.height * 100}%`,
+                          clipPath: panel.shape || panel.corners ? `polygon(${panelCorners(panel).map(([x, y]) => `${x * 100}% ${y * 100}%`).join(",")})` : undefined,
                         }}
                       >
                         {i + 1}
@@ -667,10 +812,7 @@ export function ComicPage() {
                 }}
               >
                 <option value="">＋ 添加页面</option>
-                <option value="1">整页大格</option>
-                <option value="2">上下双格</option>
-                <option value="3">三段分镜</option>
-                <option value="4">四格分页</option>
+                {PANEL_COUNTS.map((count) => <option key={count} value={count}>{count} 格页面</option>)}
               </select>
             </div>
           </aside>
@@ -686,6 +828,10 @@ export function ComicPage() {
                     </span>
                   </div>
                   <div className="comic-inline-tools">
+                    <Button size="sm" icon={<LayoutPanelTop size={14} />} disabled={!!busy}
+                      onClick={() => { setTab("layout"); setPreview(false); }}>
+                      画面布局
+                    </Button>
                     <IconButton
                       label="上一页"
                       disabled={pageIndex <= 0}
@@ -710,11 +856,14 @@ export function ComicPage() {
                   pageId={page.id}
                   selectedId={selectedId}
                   editable={!preview && !busy}
+                  editingCorners={tab === "layout" && cornerEdit}
                   onSelect={(id) => {
                     setSelectedId(id);
-                    setTab("panel");
+                    if (tab !== "layout") setTab("panel");
                   }}
                   onRect={rectChange}
+                  onTail={(tailX, tailY) => patchBubble({ tailX, tailY })}
+                  onCorners={editCorners}
                   onError={reportError}
                 />
               </>
@@ -796,15 +945,19 @@ export function ComicPage() {
             <div className="comic-tabs">
               {(
                 [
-                  { key: "panel", label: "分镜", icon: Pencil },
-                  { key: "episode", label: "脚本", icon: LayoutPanelTop },
+                      { key: "panel", label: "分镜", icon: Pencil },
+                      { key: "episode", label: "脚本", icon: LayoutPanelTop },
+                      { key: "layout", label: "布局", icon: LayoutPanelTop },
                   { key: "cast", label: "角色", icon: Users },
                   { key: "checks", label: "检查", icon: ShieldCheck },
                 ] as const
               ).map((item) => (
                 <button
                   key={item.key}
-                  onClick={() => setTab(item.key)}
+                   onClick={() => {
+                     setTab(item.key);
+                     if (item.key === "layout") setPreview(false);
+                   }}
                   className={tab === item.key ? "is-active" : ""}
                 >
                   <item.icon size={14} />
@@ -968,7 +1121,9 @@ export function ComicPage() {
                               竖排
                             </label>
                           </div>
-                          {bubble.kind === "speech" && (
+                          <BubbleStylePicker bubble={bubble} disabled={!!busy}
+                            onChange={(style) => patchBubble({ style })} />
+                          {(bubble.kind === "speech" || (bubble.kind === "thought" && bubble.style === "cloud")) && (
                             <div className="comic-form-pair">
                               <NumberField
                                 label="尾巴 X %"
@@ -1379,24 +1534,50 @@ export function ComicPage() {
                   >
                     生成分页分镜
                   </Button>
-                  {candidates.map((candidate) => (
+                  {hasBatchCandidates && (
+                    <div className="comic-settings-fields">
+                      <Button size="sm" tone="primary" disabled={!!busy || selectedCandidates.length < 2}
+                        onClick={() => void acceptStoryboards(selectedCandidates)}>
+                        确认所选分镜{selectedCandidates.length ? `（${selectedCandidates.length} 份）` : ""}
+                      </Button>
+                      <p className="comic-muted">勾选要确认的候选。新增页按勾选顺序追加，同一页发生冲突时会保留未通过的候选。</p>
+                    </div>
+                  )}
+                  {candidates.map((candidate) => {
+                    const targetId = candidate.payload.storyboardPage?.pageId;
+                    const appendIds = appendedPageIds(candidate);
+                    const scoped = scopedStoryboard(candidate);
+                    const selection = selectedCandidates.findIndex((item) => item.id === candidate.id);
+                    const version = Math.max(doc.revision, latest?.revision ?? 0);
+                    const stale = !scoped && typeof candidate.payload.revision === "number" && candidate.payload.revision !== version;
+                    const candidatePages: Page[] = Array.isArray(candidate.payload.pages)
+                      ? candidate.payload.pages.filter((p: Page) => appendIds.length ? appendIds.includes(p.id) : !targetId || p.id === targetId) : [];
+                    return (
                     <div key={candidate.id} className="comic-candidate">
-                      <h3>分镜候选</h3>
+                      <h3>{appendIds.length ? "追加页候选" : "分镜候选"}</h3>
                       <span>
-                        {Array.isArray(candidate.payload.pages)
-                          ? candidate.payload.pages.length
-                          : 0}{" "}
-                        页 · 待确认
+                        {candidatePages.length} 页 · {stale ? "基于旧版本" : "待确认"}
                       </span>
+                      {scoped && hasBatchCandidates && (
+                        <label className="comic-checkbox">
+                          <input type="checkbox" checked={selection >= 0} disabled={!!busy}
+                            onChange={(event) => {
+                              const checked = event.target.checked;
+                              setCandidateOrder((order) => checked ? [...order.filter((id) => id !== candidate.id), candidate.id]
+                                : order.filter((id) => id !== candidate.id));
+                            }} />
+                          {`勾选 ${candidatePages[0]?.title || "分镜"}${selection >= 0 ? `（第 ${selection + 1} 项）` : ""}`}
+                        </label>
+                      )}
+                      {stale && <p className="comic-muted">仍可查看原分镜，请基于当前页稿重新生成后再确认。</p>}
                       <details>
                         <summary>查看分镜</summary>
                         <div className="comic-candidate-pages">
-                          {Array.isArray(candidate.payload.pages) &&
-                            candidate.payload.pages.map(
+                          {candidatePages.map(
                               (p: Page, index: number) => (
                                 <section key={p.id || index}>
                                   <h4>
-                                    第 {index + 1} 页 · {p.title}
+                                    {scoped ? p.title : `第 ${index + 1} 页 · ${p.title}`}
                                   </h4>
                                   {Array.isArray(p.panels) &&
                                     p.panels.map(
@@ -1440,22 +1621,8 @@ export function ComicPage() {
                         <Button
                           size="sm"
                           icon={<Check size={13} />}
-                          disabled={!!busy}
-                          onClick={() =>
-                            void run("accept", async () => {
-                              if (dirty) {
-                                setError(
-                                  "请先保存当前修改；生成前版本的候选可能已过期。",
-                                );
-                                return;
-                              }
-                              await ipc.candidateAccept(candidate.id);
-                              const list = await refresh(doc.id);
-                              const updated = list.find((e) => e.id === doc.id);
-                              if (updated) install(updated);
-                              await useAppStore.getState().refreshProject();
-                            })
-                          }
+                          disabled={!!busy || stale}
+                          onClick={() => void acceptStoryboards([candidate])}
                         >
                           确认分镜
                         </Button>
@@ -1473,9 +1640,16 @@ export function ComicPage() {
                         </Button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </>
               )}
+              {tab === "layout" && (page ? (
+                <LayoutControls key={page.id} page={page} rtl={doc.readingDirection === "rtl"} bubble={bubble} disabled={!!busy}
+                  editingCorners={cornerEdit} panel={panel} onToggleCorners={toggleCornerEdit}
+                  onResetCorners={() => patchPanel({ shape: undefined, corners: undefined })}
+                  onApply={applyLayout} onSelect={setSelectedId} onStyle={(style) => patchBubble({ style })} onConfirm={confirmLayout} />
+              ) : <p className="comic-muted">生成分镜或添加页面后，即可设置画面布局。</p>)}
               {tab === "cast" && (
                 <>
                   <div className="comic-property-heading">
@@ -2025,7 +2199,7 @@ function RenderVersion({
             disabled={disabled}
             onClick={onSelect}
           >
-            {render.reviewStatus === "accepted" ? "切换到此版" : "确认选用"}
+            {render.reviewStatus === "accepted" || !render.candidateId ? "选用此版" : "确认选用"}
           </Button>
           {render.reviewStatus === "pending" && (
             <IconButton label="拒绝画面" disabled={disabled} onClick={onReject}>

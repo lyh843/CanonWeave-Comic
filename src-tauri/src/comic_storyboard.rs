@@ -140,6 +140,7 @@ fn storyboard_pages(raw: serde_json::Value, expected: usize) -> Result<Vec<Comic
     }
     for page in &mut pages {
         page.id.clear();
+        page.layout_reviewed = false;
         for panel in &mut page.panels {
             panel.id.clear();
             panel.selected_render_id = None;

@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
+use crate::comic_layout::{bubble_outline, lettering_inset, panel_outline, panels_overlap, valid_panel_corners};
 use crate::domain::*;
 use crate::error::{AppError, AppResult};
 
@@ -336,6 +337,9 @@ pub fn validate(doc: &ComicEpisode) -> AppResult<()> {
         for panel in &page.panels {
             if panel.id.is_empty() || !ids.insert(panel.id.as_str()) || !valid_rect(&panel.rect) {
                 return Err(fail("分格 ID 或位置尺寸无效，分格必须位于页面以内"));
+            }
+            if !valid_panel_corners(panel) {
+                return Err(fail("分格四角必须在页面内依次围成不交叉的凸四边形"));
             }
             if ![panel.crop_x, panel.crop_y]
                 .iter()
@@ -753,12 +757,24 @@ pub(super) fn store_image(
     Ok((relative, hash, image.width(), image.height()))
 }
 
-pub fn finish_render(
+#[cfg(test)]
+fn finish_render(
     conn: &Connection,
     root: &Path,
     pid: &str,
     rid: &str,
     raw: &[u8],
+) -> AppResult<()> {
+    finish_render_with_review(conn, root, pid, rid, raw, true)
+}
+
+pub(crate) fn finish_render_with_review(
+    conn: &Connection,
+    root: &Path,
+    pid: &str,
+    rid: &str,
+    raw: &[u8],
+    create_candidate: bool,
 ) -> AppResult<()> {
     let (relative, hash, width, height) = store_image(root, raw, None)?;
     let tx = conn.unchecked_transaction()?;
@@ -771,7 +787,7 @@ pub fn finish_render(
         let _ = std::fs::remove_file(root.join(&relative));
         return Ok(());
     }
-    let candidate = crate::candidates::insert(
+    let candidate = create_candidate.then(|| crate::candidates::insert(
         &tx,
         pid,
         "comic_art",
@@ -779,10 +795,32 @@ pub fn finish_render(
         Some("comic:image-generation"),
         None,
         0.8,
-    )?;
-    tx.execute("UPDATE comic_render SET status='ready',asset_path=?2,asset_hash=?3,candidate_id=?4,finished_at=?5,pixel_width=?6,pixel_height=?7 WHERE id=?1", params![rid,relative,hash,candidate.id,crate::now(),width,height])?;
+    )).transpose()?.map(|candidate| candidate.id);
+    tx.execute("UPDATE comic_render SET status='ready',asset_path=?2,asset_hash=?3,candidate_id=?4,finished_at=?5,pixel_width=?6,pixel_height=?7 WHERE id=?1", params![rid,relative,hash,candidate,crate::now(),width,height])?;
     tx.commit()?;
     Ok(())
+}
+
+pub(crate) fn select_available_art(conn: &Connection, pid: &str, episode: Option<&str>, render_ids: &[String]) -> AppResult<ComicEpisode> {
+    let tx = conn.unchecked_transaction()?;
+    let mut selected_episode = episode.map(str::to_owned);
+    let mut panels = HashSet::new();
+    for rid in render_ids {
+        let (eid, panel, candidate, status): (String, String, Option<String>, Option<String>) = tx.query_row(
+            "SELECT r.episode_id,r.panel_id,r.candidate_id,c.status FROM comic_render r LEFT JOIN candidate c ON c.id=r.candidate_id WHERE r.id=?1 AND r.project_id=?2",
+            params![rid, pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional()?.ok_or_else(|| fail(format!("找不到画面版本 {rid}")))?;
+        if selected_episode.as_ref().is_some_and(|episode| episode != &eid) { return Err(fail("画面不属于指定漫画话")); }
+        if !panels.insert(panel) { return Err(fail("每格只能选用一个画面版本")); }
+        if candidate.is_some() && status.as_deref() != Some("accepted") { return Err(fail("这张画面仍是人工审阅候选，请先由作者确认，或选用托管绘制的版本")); }
+        select_art(&tx, pid, rid)?;
+        tx.execute("INSERT INTO audit_log(id,project_id,action,subject,created_at) VALUES(?1,?2,'comic_art_select',?3,?4)",params![id(),pid,rid,crate::now()])?;
+        selected_episode = Some(eid);
+    }
+    let eid = selected_episode.filter(|_| !render_ids.is_empty()).ok_or_else(|| fail("请指定要选用的画面版本"))?;
+    let doc = get(&tx, pid, &eid)?;
+    tx.commit()?;
+    Ok(doc)
 }
 
 pub fn select_art(conn: &Connection, pid: &str, rid: &str) -> AppResult<String> {
@@ -815,8 +853,129 @@ pub fn apply_storyboard(
     pid: &str,
     payload: &serde_json::Value,
 ) -> AppResult<String> {
-    let doc: ComicEpisode = serde_json::from_value(payload.clone())?;
-    Ok(save(conn, pid, &doc)?.id)
+    let proposal: ComicEpisode = serde_json::from_value(payload.clone())?;
+    let mut current = get(conn, pid, &proposal.id)?;
+    if let Some(scope) = payload.get("storyboardAppend") {
+        let scope: StoryboardAppendScope = serde_json::from_value(scope.clone())?;
+        let base_len = proposal.pages.len().checked_sub(scope.page_ids.len())
+            .ok_or_else(|| fail("追加分镜候选的页数无效"))?;
+        let (base, added) = proposal.pages.split_at(base_len);
+        if added.is_empty() || !added.iter().map(|p| &p.id).eq(scope.page_ids.iter()) {
+            return Err(fail("追加分镜候选缺少新增页面"));
+        }
+        if current.pages.len() < base_len
+            || !current.pages.iter().take(base_len).map(|page| &page.id).eq(base.iter().map(|page| &page.id))
+        {
+            return Err(fail("原有页序已变化，无法确定追加位置。请查看原候选，并基于当前页稿重新提出。"));
+        }
+        append_candidate_pages(&mut current, added)?;
+        return Ok(save(conn, pid, &current)?.id);
+    }
+    if let Some(scope) = payload.get("storyboardPage") {
+        let scope: StoryboardPageScope = serde_json::from_value(scope.clone())?;
+        let target = current.pages.iter_mut().find(|page| page.id == scope.page_id)
+            .ok_or_else(|| fail("候选所修改的分镜页已被移除，请基于当前页稿重新提出候选"))?;
+        if page_content_hash(target)? != scope.base_hash {
+            return Err(fail(format!("候选所修改的「{}」已有新改动。原候选仍可查看，请基于最新页稿重新提出候选。", target.title)));
+        }
+        let replacement = proposal.pages.into_iter().find(|page| page.id == scope.page_id)
+            .ok_or_else(|| fail("分镜候选缺少待替换的页面"))?;
+        *target = replacement;
+        return Ok(save(conn, pid, &current)?.id);
+    }
+    if proposal.revision != current.revision {
+        return Err(fail("这份分镜候选基于旧版本。原候选仍可查看，请基于最新页稿重新生成。"));
+    }
+    Ok(save(conn, pid, &proposal)?.id)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoryboardPageScope {
+    page_id: String,
+    base_hash: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoryboardAppendScope {
+    page_ids: Vec<String>,
+}
+
+fn append_candidate_pages(current: &mut ComicEpisode, added: &[ComicPage]) -> AppResult<()> {
+    let mut used = HashSet::new();
+    for page in &current.pages {
+        used.insert(page.id.clone());
+        for panel in &page.panels {
+            used.insert(panel.id.clone());
+            used.extend(panel.bubbles.iter().map(|bubble| bubble.id.clone()));
+        }
+    }
+    for page in added {
+        if !used.insert(page.id.clone()) {
+            return Err(fail("候选的新增页已存在，请检查当前页稿"));
+        }
+    }
+    // Older Agent proposals can reuse model-provided panel/bubble IDs across pages.
+    let assign = |value: &mut String, used: &mut HashSet<String>| {
+        while value.is_empty() || !used.insert(value.clone()) {
+            *value = id();
+        }
+    };
+    for page in added {
+        let mut page = page.clone();
+        page.layout_reviewed = false;
+        for panel in &mut page.panels {
+            assign(&mut panel.id, &mut used);
+            panel.selected_render_id = None;
+            for bubble in &mut panel.bubbles {
+                assign(&mut bubble.id, &mut used);
+            }
+        }
+        current.pages.push(page);
+    }
+    Ok(())
+}
+
+/// Recover the append intent for old Agent cards from their recorded tool call.
+pub(crate) fn recover_storyboard_append(conn: &Connection, pid: &str, candidate: &mut Candidate) -> AppResult<()> {
+    if candidate.status != "pending" || candidate.kind != "comic_storyboard"
+        || candidate.payload.get("storyboardAppend").is_some() || candidate.payload.get("storyboardPage").is_some()
+    {
+        return Ok(());
+    }
+    let (Some(run), Some(step)) = (&candidate.agent_run_id, &candidate.agent_step_id) else { return Ok(()) };
+    let recorded: Option<String> = conn.query_row(
+        "SELECT s.input_json FROM agent_step s JOIN agent_run r ON r.id=s.run_id
+         WHERE s.id=?1 AND r.id=?2 AND r.project_id=?3 AND s.tool_name='propose_comic_page' AND s.status='completed'
+           AND EXISTS (SELECT 1 FROM json_each(s.candidate_ids) WHERE value=?4)",
+        params![step, run, pid, candidate.id], |row| row.get(0),
+    ).optional()?;
+    let Some(input) = recorded.and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()) else { return Ok(()) };
+    if input.get("pageId").is_some_and(|id| !id.is_null())
+        || input["episodeId"].as_str().is_none()
+        || input["episodeId"] != candidate.payload["id"]
+        || input["baseRevision"].as_i64().is_none()
+        || input["baseRevision"] != candidate.payload["revision"]
+    {
+        return Ok(());
+    }
+    if let Some(page_id) = candidate.payload["pages"].as_array().and_then(|pages| pages.last())
+        .and_then(|page| page["id"].as_str()).filter(|id| !id.is_empty())
+    {
+        candidate.payload["storyboardAppend"] = serde_json::to_value(StoryboardAppendScope { page_ids: vec![page_id.into()] })?;
+    }
+    Ok(())
+}
+
+fn page_content_hash(page: &ComicPage) -> AppResult<String> {
+    let mut content = page.clone();
+    // Neither selecting art nor acknowledging the layout rewrites the storyboard.
+    content.layout_reviewed = false;
+    for panel in &mut content.panels {
+        panel.selected_render_id = None;
+    }
+    Ok(crate::hash_text(&serde_json::to_string(&content)?))
 }
 
 pub fn propose_storyboard(
@@ -824,16 +983,50 @@ pub fn propose_storyboard(
     pid: &str,
     doc: &ComicEpisode,
 ) -> AppResult<Candidate> {
+    propose_storyboard_with_scope(conn, pid, doc, None)
+}
+
+pub fn propose_storyboard_page(
+    conn: &Connection,
+    pid: &str,
+    doc: &ComicEpisode,
+    page_id: &str,
+) -> AppResult<Candidate> {
+    propose_storyboard_with_scope(conn, pid, doc, Some(page_id))
+}
+
+fn propose_storyboard_with_scope(
+    conn: &Connection,
+    pid: &str,
+    doc: &ComicEpisode,
+    page_id: Option<&str>,
+) -> AppResult<Candidate> {
     validate(doc)?;
     let current = get(conn, pid, &doc.id)?;
     if current.revision != doc.revision {
         return Err(fail("生成期间分镜已修改，请重新生成候选"));
     }
+    let mut payload = serde_json::to_value(doc)?;
+    if let Some(page_id) = page_id {
+        let page = current.pages.iter().find(|page| page.id == page_id)
+            .ok_or_else(|| fail("找不到待修改漫画页"))?;
+        payload["storyboardPage"] = serde_json::to_value(StoryboardPageScope {
+            page_id: page_id.into(),
+            base_hash: page_content_hash(page)?,
+        })?;
+    } else if doc.pages.len() > current.pages.len() {
+        let start = current.pages.len();
+        if &payload["pages"].as_array().unwrap()[..start] == serde_json::to_value(&current.pages)?.as_array().unwrap() {
+            payload["storyboardAppend"] = serde_json::to_value(StoryboardAppendScope {
+                page_ids: doc.pages[start..].iter().map(|page| page.id.clone()).collect(),
+            })?;
+        }
+    }
     crate::candidates::insert(
         conn,
         pid,
         "comic_storyboard",
-        serde_json::to_value(doc)?,
+        payload,
         Some("comic:storyboard-generation"),
         None,
         0.8,
@@ -1023,11 +1216,7 @@ fn bubble_lines(bubble: &ComicBubble) -> Vec<String> {
     } else {
         bubble.rect.width * PAGE_WIDTH
     };
-    let inset = if ["speech", "thought"].contains(&bubble.kind.as_str()) {
-        0.72
-    } else {
-        1.0
-    };
+    let inset = lettering_inset(bubble);
     let capacity = ((unit * inset - 24.0)
         / (bubble.font_size * if bubble.vertical { 1.2 } else { 1.0 }))
     .floor()
@@ -1076,29 +1265,29 @@ pub fn checks(conn: &Connection, pid: &str, doc: &ComicEpisode) -> AppResult<Vec
                 add("error", page, panel, "尚未选用画面".into());
             }
             for other in page.panels.iter().skip(index + 1) {
-                let a = &panel.rect;
-                let b = &other.rect;
-                if a.x < b.x + b.width - 0.001
-                    && b.x < a.x + a.width - 0.001
-                    && a.y < b.y + b.height - 0.001
-                    && b.y < a.y + a.height - 0.001
-                {
+                if panels_overlap(panel, other) {
                     add("warning", page, panel, "分格与其他格重叠".into());
                 }
             }
             for bubble in &panel.bubbles {
                 let lines = bubble_lines(bubble);
-                let inset = if ["speech", "thought"].contains(&bubble.kind.as_str()) {
-                    0.72
+                let inset = lettering_inset(bubble);
+                let longest = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+                let needed = longest as f64 * bubble.font_size
+                    * if bubble.vertical { 1.2 } else { 1.0 } + 24.0;
+                let line_space = (if bubble.vertical {
+                    bubble.rect.height * PAGE_HEIGHT
                 } else {
-                    1.0
-                };
+                    bubble.rect.width * PAGE_WIDTH
+                }) * inset;
                 let available = (if bubble.vertical {
                     bubble.rect.width * PAGE_WIDTH
                 } else {
                     bubble.rect.height * PAGE_HEIGHT
                 }) * inset;
-                if lines.len() as f64 * bubble.font_size * 1.25 + 24.0 > available {
+                if !bubble.text.trim().is_empty()
+                    && (lines.len() as f64 * bubble.font_size * 1.25 + 24.0 > available || needed > line_space)
+                {
                     add(
                         "error",
                         page,
@@ -1211,7 +1400,15 @@ fn build_page_svg(
             r.width * PAGE_WIDTH,
             r.height * PAGE_HEIGHT,
         );
-        svg.push_str(&format!(r##"<defs><clipPath id="p{index}"><rect x="{x}" y="{y}" width="{w}" height="{h}"/></clipPath></defs><rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#f1f3f5"/>"##));
+        let outline = if panel.shape.is_some() || panel.corners.is_some() {
+            let points = panel_outline(panel)
+                .map(|(x, y)| format!("{},{}", x * PAGE_WIDTH, y * PAGE_HEIGHT))
+                .join(" ");
+            format!(r#"polygon points="{points}""#)
+        } else {
+            format!(r#"rect x="{x}" y="{y}" width="{w}" height="{h}""#)
+        };
+        svg.push_str(&format!(r##"<defs><clipPath id="p{index}"><{outline}/></clipPath></defs><{outline} fill="#f1f3f5"/>"##));
         if let Some(rid) = &panel.selected_render_id {
             // A preview document may edit layout, but cannot borrow artwork from another episode/panel.
             let dimensions:Option<(f64,f64)>=conn.query_row("SELECT pixel_width,pixel_height FROM comic_render WHERE id=?1 AND project_id=?2 AND episode_id=?3 AND panel_id=?4 AND status='ready'",params![rid,pid,doc.id,panel.id],|r| Ok((r.get::<_,u32>(0)? as f64,r.get::<_,u32>(1)? as f64))).optional()?;
@@ -1221,10 +1418,16 @@ fn build_page_svg(
             let (dw, dh) = (iw * scale, ih * scale);
             let (dx, dy) = (x + (w - dw) * panel.crop_x, y + (h - dh) * panel.crop_y);
             svg.push_str(&format!(r#"<image x="{dx}" y="{dy}" width="{dw}" height="{dh}" clip-path="url(#p{index})" xlink:href="{data}"/>"#));
+        } else if panel.corners.is_some() {
+            let points = panel_outline(panel);
+            let cx = points.iter().map(|p| p.0).sum::<f64>() * PAGE_WIDTH / 4.0;
+            let cy = points.iter().map(|p| p.1).sum::<f64>() * PAGE_HEIGHT / 4.0;
+            svg.push_str(&format!(r##"<text x="{cx}" y="{cy}" text-anchor="middle" dominant-baseline="central" font-family="sans-serif" font-size="30" fill="#929ba5">{}</text>"##,index+1));
         } else {
-            svg.push_str(&format!(r##"<text x="{}" y="{}" font-family="sans-serif" font-size="30" fill="#929ba5">{}</text>"##,x+20.0,y+45.0,index+1));
+            let label_y = if panel.shape == Some(ComicPanelShape::SlantStart) { y + h * 0.2 } else { y };
+            svg.push_str(&format!(r##"<text x="{}" y="{}" font-family="sans-serif" font-size="30" fill="#929ba5">{}</text>"##,x+20.0,label_y+45.0,index+1));
         }
-        svg.push_str(&format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="black" stroke-width="4"/>"#));
+        svg.push_str(&format!(r#"<{outline} fill="none" stroke="black" stroke-width="4"/>"#));
     }
     for panel in &page.panels {
         for bubble in &panel.bubbles {
@@ -1237,14 +1440,7 @@ fn build_page_svg(
             );
             let cx = x + w / 2.0;
             let cy = y + h / 2.0;
-            if bubble.kind == "speech" {
-                output.svg.push_str(&format!(r#"<path d="M {} {} L {} {} L {} {} Z" fill="white" stroke="black" stroke-width="2"/>"#,cx-12.0,cy,bubble.tail_x*PAGE_WIDTH,bubble.tail_y*PAGE_HEIGHT,cx+12.0,cy));
-            }
-            if bubble.kind == "narration" {
-                output.svg.push_str(&format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="white" stroke="black" stroke-width="2"/>"#));
-            } else if bubble.kind != "sfx" {
-                output.svg.push_str(&format!(r#"<ellipse cx="{cx}" cy="{cy}" rx="{}" ry="{}" fill="white" stroke="black" stroke-width="2" {}/ >"#,w/2.0,h/2.0,if bubble.kind=="thought" {r#"stroke-dasharray="5 4""#} else {""}).replace("/ >","/>"));
-            }
+            bubble_outline(&mut output.svg, bubble);
             let lines = bubble_lines(bubble);
             let size = bubble.font_size;
             if bubble.vertical {
@@ -1454,12 +1650,15 @@ mod tests {
                 id: id(),
                 title: "第一页".into(),
                 hook: String::new(),
+                layout_reviewed: false,
                 panels: vec![ComicPanel {
                     id: id(),
                     purpose: "建立场景".into(),
                     shot: "wide".into(),
                     description: "雨夜的车站".into(),
                     cast_ids: vec![],
+                    shape: None,
+                    corners: None,
                     rect: ComicRect {
                         x: 0.04,
                         y: 0.04,
@@ -1539,6 +1738,47 @@ mod tests {
     }
 
     #[test]
+    fn slanted_panels_keep_a_visible_gutter_in_the_export() {
+        let mut doc = document();
+        let page = &mut doc.pages[0];
+        let upper = &mut page.panels[0];
+        let height = 0.905 / 1.8;
+        upper.rect.height = height;
+        upper.shape = Some(ComicPanelShape::SlantEnd);
+        let mut lower = upper.clone();
+        lower.id = id();
+        lower.rect.y = 0.96 - height;
+        lower.shape = Some(ComicPanelShape::SlantStart);
+        assert!(!panels_overlap(upper, &lower));
+        lower.rect.y -= 0.02;
+        assert!(panels_overlap(upper, &lower));
+        lower.rect.y += 0.02;
+        page.panels.push(lower);
+        let conn = Connection::open_in_memory().unwrap();
+        let svg = build_page_svg(&conn, Path::new("."), "", &doc, &doc.pages[0].id).unwrap();
+        assert!(svg.svg.contains(r#"<clipPath id="p0"><polygon"#));
+        let result = raster(&svg, &raster_options()).unwrap();
+        let red = |y: f64| result.pixel(1044, (y * PAGE_HEIGHT) as u32).unwrap().red();
+        assert_eq!(red(0.46), 255);
+        assert_eq!(red(0.43), 241);
+        assert_eq!(red(0.49), 241);
+    }
+
+    #[test]
+    fn custom_corners_clip_the_export_and_reject_intersecting_edges() {
+        let mut doc = document();
+        doc.pages[0].panels[0].corners = Some([[0.0, 0.0], [1.0, 0.3], [0.9, 1.0], [0.0, 1.0]]);
+        let conn = Connection::open_in_memory().unwrap();
+        let svg = build_page_svg(&conn, Path::new("."), "", &doc, &doc.pages[0].id).unwrap();
+        assert!(svg.svg.contains(r#"<clipPath id="p0"><polygon"#));
+        let result = raster(&svg, &raster_options()).unwrap();
+        assert_eq!(result.pixel(990, 200).unwrap().red(), 255);
+        assert_eq!(result.pixel(990, 600).unwrap().red(), 241);
+        doc.pages[0].panels[0].corners.as_mut().unwrap().swap(1, 2);
+        assert!(validate(&doc).is_err());
+    }
+
+    #[test]
     fn image_url_and_validation_reject_invalid_input() {
         assert_eq!(
             image_url("https://example.com/v1/").unwrap(),
@@ -1608,6 +1848,38 @@ mod tests {
         assert!(select_art(&loaded.conn, &pid, &rid).is_err());
         assert!(export(&loaded.conn, &root, &pid, &doc.id, "png").is_err());
         assert!(asset_path(&root, "assets/comic/../../project.json").is_err());
+    }
+
+    #[test]
+    fn delegated_art_can_be_selected_and_exported_without_confirming_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = crate::project::create(&CreateProjectInput {
+            name: "漫画托管".into(),
+            root_path: temp.path().to_string_lossy().into_owned(),
+            mode: "idea".into(),
+            writing_language: None,
+        }).unwrap();
+        let conn = &project.conn;
+        let pid = &project.summary.id;
+        let doc = save(conn, pid, &document()).unwrap();
+        let panel = &doc.pages[0].panels[0];
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(32, 32).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let complete = |create_candidate| {
+            let (rid, _) = start_render(conn, pid, &doc.id, &panel.id, "test", None).unwrap();
+            assert!(begin_render(conn, &rid).unwrap());
+            finish_render_with_review(conn, &project.root, pid, &rid, bytes.get_ref(), create_candidate).unwrap();
+            rid
+        };
+        let pending = complete(true);
+        let managed = complete(false);
+        assert!(select_available_art(conn, pid, Some(&doc.id), &[pending]).is_err());
+        assert!(select_available_art(conn, pid, Some(&doc.id), &[managed.clone(), "missing".into()]).is_err());
+        assert_eq!(get(conn, pid, &doc.id).unwrap().revision, doc.revision);
+        let selected = select_available_art(conn, pid, Some(&doc.id), &[managed.clone()]).unwrap();
+        assert_eq!(selected.pages[0].panels[0].selected_render_id.as_deref(), Some(managed.as_str()));
+        let outputs = export(conn, &project.root, pid, &doc.id, "png").unwrap();
+        assert!(Path::new(&outputs[0]).is_file());
     }
 
     #[test]
@@ -1809,6 +2081,85 @@ mod tests {
     }
 
     #[test]
+    fn page_candidates_apply_independently_but_cannot_overwrite_the_same_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut loaded = crate::project::create(&CreateProjectInput {
+            name: "分页候选".into(),
+            root_path: temp.path().join("project").to_string_lossy().into_owned(),
+            mode: "idea".into(),
+            writing_language: None,
+        }).unwrap();
+        let pid = loaded.summary.id.clone();
+        let mut doc = document();
+        let mut second = doc.pages[0].clone();
+        second.id = id();
+        second.panels[0].id = id();
+        doc.pages.push(second);
+        let base = save(&loaded.conn, &pid, &doc).unwrap();
+        let propose = |index: usize, title: &str| {
+            let mut proposal = base.clone();
+            proposal.pages[index].title = title.into();
+            propose_storyboard_page(&loaded.conn, &pid, &proposal, &proposal.pages[index].id).unwrap()
+        };
+        let first = propose(0, "开场修订");
+        let second = propose(1, "转折修订");
+        let overlapping = propose(0, "另一种开场");
+        crate::candidates::accept(&mut loaded.conn, &pid, &first.id).unwrap();
+        crate::candidates::accept(&mut loaded.conn, &pid, &second.id).unwrap();
+        let error = crate::candidates::accept(&mut loaded.conn, &pid, &overlapping.id).unwrap_err();
+        assert!(error.to_string().contains("开场修订"));
+        let result = get(&loaded.conn, &pid, &base.id).unwrap();
+        assert_eq!(result.pages[0].title, "开场修订");
+        assert_eq!(result.pages[1].title, "转折修订");
+        assert_eq!(crate::candidates::get(&loaded.conn, &pid, &overlapping.id).unwrap().status, "pending");
+    }
+
+    #[test]
+    fn new_and_legacy_agent_appends_from_one_revision_can_both_be_confirmed() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut loaded = crate::project::create(&CreateProjectInput {
+            name: "追加候选".into(),
+            root_path: temp.path().join("project").to_string_lossy().into_owned(),
+            mode: "idea".into(),
+            writing_language: None,
+        }).unwrap();
+        let pid = loaded.summary.id.clone();
+        let base = save(&loaded.conn, &pid, &document()).unwrap();
+        let mut first_doc = base.clone();
+        let mut added = base.pages[0].clone();
+        added.id = id();
+        added.panels[0].id = id();
+        added.title = "第二页".into();
+        first_doc.pages.push(added.clone());
+        let first = propose_storyboard(&loaded.conn, &pid, &first_doc).unwrap();
+        assert_eq!(first.payload["storyboardAppend"]["pageIds"][0], added.id);
+
+        added.id = id();
+        added.title = "第三页".into();
+        let mut old_doc = base.clone();
+        old_doc.pages.push(added.clone());
+        let legacy = crate::candidates::insert(&loaded.conn, &pid, "comic_storyboard", serde_json::to_value(&old_doc).unwrap(), None, None, 0.8).unwrap();
+        loaded.conn.execute("INSERT INTO agent_run(id,project_id,goal,created_at,updated_at) VALUES('run',?1,'追加分镜','now','now')", [&pid]).unwrap();
+        loaded.conn.execute(
+            "INSERT INTO agent_step(id,run_id,seq,kind,tool_name,input_json,status,candidate_ids)
+             VALUES('step','run',1,'tool','propose_comic_page',?1,'completed',?2)",
+            params![json!({"episodeId": base.id, "baseRevision": base.revision, "page": added}).to_string(), json!([legacy.id]).to_string()],
+        ).unwrap();
+        loaded.conn.execute("UPDATE candidate SET agent_run_id='run',agent_step_id='step' WHERE id=?1", [&legacy.id]).unwrap();
+
+        let mut edited = base.clone();
+        edited.pages[0].title = "作者已修改第一页".into();
+        save(&loaded.conn, &pid, &edited).unwrap();
+        crate::candidates::accept(&mut loaded.conn, &pid, &first.id).unwrap();
+        let pending = crate::candidates::list(&loaded.conn, &pid, Some("pending"), Some("comic_storyboard")).unwrap();
+        assert_eq!(pending[0].payload["storyboardAppend"]["pageIds"][0], added.id);
+        crate::candidates::accept(&mut loaded.conn, &pid, &legacy.id).unwrap();
+        let saved = get(&loaded.conn, &pid, &base.id).unwrap();
+        assert_eq!(saved.pages.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["作者已修改第一页", "第二页", "第三页"]);
+        assert_ne!(saved.pages[1].panels[0].id, saved.pages[2].panels[0].id);
+    }
+
+    #[test]
     fn interrupted_jobs_are_recoverable_and_lettering_is_checked() {
         let temp = tempfile::tempdir().unwrap();
         let loaded = crate::project::create(&CreateProjectInput {
@@ -1836,10 +2187,17 @@ mod tests {
         assert!(crate::agent::next_actions(&loaded.conn, pid)
             .unwrap()
             .iter()
+            .any(|a| a.key == "comic_layout"));
+        doc.pages[0].layout_reviewed = true;
+        doc = save(&loaded.conn, pid, &doc).unwrap();
+        assert!(crate::agent::next_actions(&loaded.conn, pid)
+            .unwrap()
+            .iter()
             .any(|a| a.key == "comic_art"));
         doc.pages[0].panels[0].bubbles.push(ComicBubble {
             id: id(),
             kind: "speech".into(),
+            style: Some(ComicBubbleStyle::Burst),
             speaker: String::new(),
             text: "很长的中文对白".repeat(20),
             rect: ComicRect {
@@ -1861,6 +2219,7 @@ mod tests {
         let svg = page_svg(&loaded.conn, &loaded.root, pid, &doc, &doc.pages[0].id).unwrap();
         assert!(!svg.contains("<script>"));
         assert!(svg.contains("&lt;"));
+        assert_eq!(svg.matches("<path d=").count(), 2); // Pointer and burst outline.
     }
 
     #[tokio::test]
