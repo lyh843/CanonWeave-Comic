@@ -148,7 +148,7 @@ export type {
   WorkflowPipeline,
 } from "./bindings";
 export type { CreateProjectInput, ModelConfigInput, ModelTestResult } from "./bindings";
-export type { ComicCast, ComicRender, ComicCheck, ComicImageConfig, EmbeddingCredentials } from "./bindings";
+export type { ComicCast, ComicRender, ComicCheck, ComicImageConfig, ComicReferenceProtocol, EmbeddingCredentials } from "./bindings";
 export type { ComicChapterSource, ComicProjectSources, ComicReference, ComicReferenceOption } from "./bindings";
 // Rust normalizes serde defaults and validates finite geometry before storing or returning a comic.
 // The generated wire types also cover deserialization, where these fields may be omitted.

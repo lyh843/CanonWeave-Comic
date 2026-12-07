@@ -338,6 +338,7 @@ async function mockComic(page: Page, hasProject = true) {
             config = {
               baseUrl: args.input.baseUrl,
               model: args.input.model,
+              referenceProtocol: args.input.referenceProtocol,
               supportedSizes: args.input.supportedSizes,
               hasApiKey: !!state.imageKey,
             };
@@ -793,6 +794,9 @@ test("model settings expose and preserve independent text, image and embedding k
   await page
     .getByLabel("服务支持的尺寸", { exact: true })
     .fill("1536x1024，1024x1536");
+  const referenceProtocol = page.getByLabel("参考图协议", { exact: true });
+  await expect(referenceProtocol).toHaveValue("auto");
+  await referenceProtocol.selectOption("bailianGenerations");
   await page.getByRole("button", { name: "保存文本配置" }).click();
   await expect(page.getByLabel("文本 API Key", { exact: true })).toHaveValue(
     "",
@@ -844,6 +848,7 @@ test("model settings expose and preserve independent text, image and embedding k
   await page.getByRole("button", { name: "模型与 API", exact: true }).click();
   await expect(page.getByText("文本密钥已保存", { exact: true })).toBeVisible();
   await expect(page.getByText("生图密钥已保存", { exact: true })).toBeVisible();
+  await expect(referenceProtocol).toHaveValue("bailianGenerations");
   await expect(page.getByLabel("Embedding 凭据", { exact: true })).toHaveValue(
     "independent",
   );

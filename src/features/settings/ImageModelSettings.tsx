@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { Check, Image, LoaderCircle, Plug, Save } from "lucide-react";
 import { Badge, Button, Field, Input } from "@/components/ui";
-import { ipc, type ComicImageConfig } from "@/lib/ipc";
+import { ipc, type ComicImageConfig, type ComicReferenceProtocol } from "@/lib/ipc";
 import { ApiKeyField } from "./ApiKeyField";
 
 export function ImageModelSettings({ onSaved }: { onSaved?: () => void }) {
   const [config, setConfig] = useState<ComicImageConfig>({
     baseUrl: "",
     model: "qwen-image-3.0-pro",
+    referenceProtocol: "auto",
     supportedSizes: [],
     hasApiKey: false,
   });
@@ -44,6 +45,7 @@ export function ImageModelSettings({ onSaved }: { onSaved?: () => void }) {
     const saved = await ipc.comicImageConfigSave({
       baseUrl: config.baseUrl,
       model: config.model,
+      referenceProtocol: config.referenceProtocol ?? "auto",
       supportedSizes: sizes
         .split(/[,，、]/)
         .map((size) => size.trim())
@@ -123,6 +125,21 @@ export function ImageModelSettings({ onSaved }: { onSaved?: () => void }) {
                 setConfig({ ...config, model: event.target.value })
               }
             />
+          </Field>
+          <Field label="参考图协议">
+            <select
+              aria-label="参考图协议"
+              className="focus-ring w-full rounded-lg border border-line bg-paper px-2.5 py-1.5 text-[12px]"
+              value={config.referenceProtocol ?? "auto"}
+              onChange={(event) =>
+                setConfig({ ...config, referenceProtocol: event.target.value as ComicReferenceProtocol })
+              }
+            >
+              <option value="auto">自动识别（百炼千问 / 通用 JSON）</option>
+              <option value="bailianGenerations">阿里云百炼（/images/generations）</option>
+              <option value="jsonEdits">通用 JSON（/images/edits）</option>
+            </select>
+            <p className="text-[11px] text-muted">百炼兼容地址会自动识别千问图像 3.0 / 2.1；使用转发地址时可手动选择百炼协议。</p>
           </Field>
           <p className="text-[12px] text-muted">生图尺寸按每个分格的宽高比自动匹配。</p>
           <details className="text-[12px] text-muted">

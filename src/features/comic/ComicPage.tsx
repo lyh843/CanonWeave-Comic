@@ -1681,7 +1681,7 @@ export function ComicPage() {
                         />
                         <span>为当前分支启用参考图</span>
                       </label>
-                      <span className="comic-muted">启用后，有参考图的分格会将图片发送到已配置生图服务的 /images/edits 接口。</span>
+                      <span className="comic-muted">启用后，绘制时会按生图设置中的「参考图协议」，将本格出场角色的参考图发送给已配置的生图服务。</span>
                     </Field>
                   )}
                   <Field label="从项目人物添加">

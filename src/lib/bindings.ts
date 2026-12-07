@@ -645,6 +645,7 @@ export type ComicImageConfig = ComicImageConfig_Serialize | ComicImageConfig_Des
 export type ComicImageConfigInput = {
 	baseUrl: string,
 	model: string,
+	referenceProtocol: ComicReferenceProtocol | null,
 	supportedSizes?: string[],
 	apiKey: string | null,
 };
@@ -652,6 +653,7 @@ export type ComicImageConfigInput = {
 export type ComicImageConfig_Deserialize = {
 	baseUrl: string,
 	model: string,
+	referenceProtocol?: ComicReferenceProtocol,
 	supportedSizes?: string[],
 	hasApiKey: boolean,
 };
@@ -659,6 +661,7 @@ export type ComicImageConfig_Deserialize = {
 export type ComicImageConfig_Serialize = {
 	baseUrl: string,
 	model: string,
+	referenceProtocol: ComicReferenceProtocol,
 	supportedSizes: string[],
 	hasApiKey: boolean,
 };
@@ -759,6 +762,8 @@ export type ComicReferenceOption = {
 	title: string,
 	summary: string,
 };
+
+export type ComicReferenceProtocol = "auto" | "jsonEdits" | "bailianGenerations";
 
 export type ComicRender = {
 	id: string,

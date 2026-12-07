@@ -105,6 +105,9 @@ impl ImageStore {
         }
         config.base_url = base_url.into();
         config.model = model.into();
+        if let Some(protocol) = input.reference_protocol {
+            config.reference_protocol = protocol;
+        }
         config.supported_sizes = sizes;
         std::fs::create_dir_all(self.path.parent().ok_or_else(|| fail("配置目录无效"))?)?;
         let tmp = self.path.with_extension("json.tmp");
@@ -187,6 +190,50 @@ pub fn image_url(base: &str) -> AppResult<String> {
     } else {
         format!("{base}/images/generations")
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReferenceApi {
+    JsonEdits,
+    BailianGenerations,
+}
+
+fn bailian_reference_limit(model: &str) -> Option<usize> {
+    let model = model.trim();
+    if model == "qwen-image-3.0" || model.starts_with("qwen-image-3.0-") {
+        Some(3)
+    } else if model == "qwen-image-2.1" || model.starts_with("qwen-image-2.1-") {
+        Some(10)
+    } else {
+        None
+    }
+}
+
+fn resolve_reference_api(config: &ComicImageConfig, generation_url: &str) -> ReferenceApi {
+    match config.reference_protocol {
+        ComicReferenceProtocol::JsonEdits => ReferenceApi::JsonEdits,
+        ComicReferenceProtocol::BailianGenerations => ReferenceApi::BailianGenerations,
+        ComicReferenceProtocol::Auto => {
+            let is_bailian = reqwest::Url::parse(generation_url).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.path() == "/compatible-mode/v1/images/generations"
+                    && url.host_str().is_some_and(|host| {
+                        host.ends_with(".maas.aliyuncs.com")
+                            || matches!(
+                                host,
+                                "dashscope.aliyuncs.com"
+                                    | "dashscope-intl.aliyuncs.com"
+                                    | "dashscope-us.aliyuncs.com"
+                            )
+                    })
+            });
+            if is_bailian && bailian_reference_limit(&config.model).is_some() {
+                ReferenceApi::BailianGenerations
+            } else {
+                ReferenceApi::JsonEdits
+            }
+        }
+    }
 }
 
 pub async fn test_image_service(config: &ComicImageConfig, key: &str) -> ModelTestResult {
@@ -1058,19 +1105,30 @@ pub async fn generate_image(
     drawing: &PanelDrawing,
     cancel: Arc<AtomicBool>,
 ) -> AppResult<Vec<u8>> {
+    let url = image_url(&config.base_url)?;
+    let reference_api =
+        (!drawing.references.is_empty()).then(|| resolve_reference_api(config, &url));
+    let url = match reference_api {
+        Some(ReferenceApi::JsonEdits) => {
+            format!("{}/edits", url.trim_end_matches("/generations"))
+        }
+        _ => url,
+    };
+    let bailian = reference_api == Some(ReferenceApi::BailianGenerations);
+    if let Some(limit) = bailian_reference_limit(&config.model).filter(|_| bailian) {
+        if drawing.references.len() > limit {
+            return Err(fail(format!(
+                "当前百炼模型每格最多接收 {limit} 张参考图，本格有 {} 张",
+                drawing.references.len()
+            )));
+        }
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(240))
+        .timeout(Duration::from_secs(if bailian { 600 } else { 240 }))
         .build()
         .map_err(|_| fail("初始化生图客户端失败"))?;
-    let url = image_url(&config.base_url)?;
-    let using_references = !drawing.references.is_empty();
-    let url = if using_references {
-        format!("{}/edits", url.trim_end_matches("/generations"))
-    } else {
-        url
-    };
-    let mut reference_payload = Vec::new();
+    let mut reference_urls = Vec::new();
     if let Some(root) = &drawing.reference_root {
         let mut total_size = 0;
         for (path, hash) in &drawing.references {
@@ -1079,9 +1137,22 @@ pub async fn generate_image(
             if total_size > MAX_IMAGE_BYTES {
                 return Err(fail("本格参考图合计超过 32 MB"));
             }
-            reference_payload.push(json!({"image_url": url}));
+            reference_urls.push(url);
         }
     }
+    let reference_payload = match reference_api {
+        Some(ReferenceApi::JsonEdits) => Some((
+            "images",
+            serde_json::Value::Array(
+                reference_urls
+                    .into_iter()
+                    .map(|url| json!({"image_url": url}))
+                    .collect(),
+            ),
+        )),
+        Some(ReferenceApi::BailianGenerations) => Some(("image", json!(reference_urls))),
+        None => None,
+    };
     let request = async {
         let sizes = image_request_sizes(config, drawing.ratio);
         let mut sizes = sizes.iter();
@@ -1090,8 +1161,8 @@ pub async fn generate_image(
         loop {
             let mut payload =
                 json!({"model":config.model,"prompt":drawing.prompt,"n":1,"size":size});
-            if using_references {
-                payload["images"] = json!(reference_payload);
+            if let Some((field, value)) = &reference_payload {
+                payload[*field] = value.clone();
             }
             let result = client
                 .post(&url)
@@ -1128,8 +1199,15 @@ pub async fn generate_image(
                         "生图服务不支持请求的尺寸 {size}，请在生图设置中填写服务支持的尺寸"
                     )));
                 }
-                if using_references {
-                    return Err(fail(format!("参考图接口返回 HTTP {}，请检查模型是否支持 JSON /images/edits，或在角色面板切换为文字档案模式", status.as_u16())));
+                if let Some(protocol) = reference_api {
+                    let hint = match protocol {
+                        ReferenceApi::JsonEdits => "JSON /images/edits，请在生图设置中检查「参考图协议」是否与服务匹配",
+                        ReferenceApi::BailianGenerations => "百炼 /images/generations，请核对百炼兼容 Base URL、模型名和参考图限制",
+                    };
+                    return Err(fail(format!(
+                        "参考图接口返回 HTTP {}（{hint}）",
+                        status.as_u16()
+                    )));
                 }
                 return Err(fail(format!(
                     "生图接口返回 HTTP {}，请检查模型名、额度和密钥",
@@ -2266,8 +2344,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn existing_config_recognizes_bailian_without_changing_other_providers() {
+        let config: ComicImageConfig = serde_json::from_value(json!({
+            "baseUrl":"https://fixture.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            "model":"qwen-image-3.0-pro",
+            "hasApiKey": true
+        }))
+        .unwrap();
+        let resolve = |config: &ComicImageConfig| {
+            resolve_reference_api(config, &image_url(&config.base_url).unwrap())
+        };
+        assert_eq!(resolve(&config), ReferenceApi::BailianGenerations);
+        assert_eq!(
+            resolve(&ComicImageConfig {
+                reference_protocol: ComicReferenceProtocol::JsonEdits,
+                ..config.clone()
+            }),
+            ReferenceApi::JsonEdits
+        );
+        assert_eq!(
+            resolve(&ComicImageConfig {
+                base_url: "https://fixture.maas.aliyuncs.com.example.org/compatible-mode/v1".into(),
+                ..config.clone()
+            }),
+            ReferenceApi::JsonEdits
+        );
+        assert_eq!(
+            resolve(&ComicImageConfig {
+                model: "custom-image-model".into(),
+                ..config
+            }),
+            ReferenceApi::JsonEdits
+        );
+    }
+
     #[tokio::test]
-    async fn reference_images_are_sent_to_edit_endpoint_in_prompt_order() {
+    async fn reference_images_use_the_selected_http_protocol_in_prompt_order() {
         use std::io::{BufRead, Read, Write};
 
         let root = tempfile::tempdir().unwrap();
@@ -2290,62 +2403,89 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let worker = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
+            for (expected_path, field, references) in [
+                (
+                    "/v1/images/edits",
+                    Some("images"),
+                    json!([{"image_url": first_url}, {"image_url": second_url}]),
+                ),
+                (
+                    "/v1/images/generations",
+                    Some("image"),
+                    json!([first_url, second_url]),
+                ),
+                ("/v1/images/generations", None, serde_json::Value::Null),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.split_whitespace().take(2).collect::<Vec<_>>(),
+                    ["POST", expected_path]
+                );
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                for key in ["images", "image"] {
+                    assert_eq!(value.get(key), (Some(key) == field).then_some(&references));
+                }
+                assert_eq!(
+                    value["prompt"],
+                    "Reference image 1 is Lin. Reference image 2 is An."
+                );
+                let response = r#"{"data":[{"b64_json":"aW1hZ2U="}]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )
                 .unwrap();
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            assert!(line.starts_with("POST /v1/images/edits "));
-            let mut length = 0;
-            loop {
-                line.clear();
-                assert!(reader.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse::<usize>().unwrap();
-                }
             }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                value["images"],
-                json!([{"image_url": first_url}, {"image_url": second_url}])
-            );
-            assert_eq!(
-                value["prompt"],
-                "Reference image 1 is Lin. Reference image 2 is An."
-            );
-            let response = r#"{"data":[{"b64_json":"aW1hZ2U="}]}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                response.len()
-            )
-            .unwrap();
         });
-        let config = ComicImageConfig {
-            base_url: format!("http://{address}/v1/images/generations"),
-            ..Default::default()
+        let mut drawing = PanelDrawing {
+            prompt: "Reference image 1 is Lin. Reference image 2 is An.".into(),
+            ratio: 1.0,
+            reference_root: Some(root.path().to_path_buf()),
+            references: vec![(first_path, first_hash), (second_path, second_hash)],
         };
-        let bytes = generate_image(
-            &config,
-            "fixture-key",
-            &PanelDrawing {
-                prompt: "Reference image 1 is Lin. Reference image 2 is An.".into(),
-                ratio: 1.0,
-                reference_root: Some(root.path().to_path_buf()),
-                references: vec![(first_path, first_hash), (second_path, second_hash)],
-            },
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(bytes, b"image");
+        for (reference_protocol, use_refs) in [
+            (ComicReferenceProtocol::Auto, true),
+            (ComicReferenceProtocol::BailianGenerations, true),
+            (ComicReferenceProtocol::BailianGenerations, false),
+        ] {
+            if !use_refs {
+                drawing.references.clear();
+            }
+            let config = ComicImageConfig {
+                base_url: format!("http://{address}/v1/images/generations"),
+                reference_protocol,
+                ..Default::default()
+            };
+            let bytes = generate_image(
+                &config,
+                "fixture-key",
+                &drawing,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bytes, b"image");
+        }
         worker.join().unwrap();
     }
 

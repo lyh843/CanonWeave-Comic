@@ -1,10 +1,21 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ComicReferenceProtocol {
+    #[default]
+    Auto,
+    JsonEdits,
+    BailianGenerations,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ComicImageConfig {
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub reference_protocol: ComicReferenceProtocol,
     #[serde(default)]
     pub supported_sizes: Vec<String>,
     // Retain an older installation's known working size for automatic fallback.
@@ -19,6 +30,7 @@ impl Default for ComicImageConfig {
         Self {
             base_url: String::new(),
             model: "qwen-image-3.0-pro".into(),
+            reference_protocol: ComicReferenceProtocol::Auto,
             supported_sizes: Vec::new(),
             size: String::new(),
             has_api_key: false,
@@ -31,6 +43,7 @@ impl Default for ComicImageConfig {
 pub struct ComicImageConfigInput {
     pub base_url: String,
     pub model: String,
+    pub reference_protocol: Option<ComicReferenceProtocol>,
     #[serde(default)]
     pub supported_sizes: Vec<String>,
     pub api_key: Option<String>,
